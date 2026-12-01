@@ -687,8 +687,10 @@ class BasTab(QWidget):
             QMessageBox.warning(self, "BAS register", "The saved columns changed during review. "
                                 "Export your draft or revert it before generating against the new columns.")
             return
-        issues = bas_model.validate_rows(self._working, self._columns)
-        blocking = [i for i in issues if "required" in i or "greater than" in i]
+        from ..profile_guides import BAS_DEPTHS
+        settings = self.model.profile_guides()
+        depth_keys = {(settings.get(key) or {}).get(field) for key in BAS_DEPTHS for field in ("value", "maximum")}
+        blocking, issues = bas_model.validation_issues(self._working, self._columns, depth_keys)
         if blocking:
             QMessageBox.warning(self, "BAS register",
                                 "Fix these before applying:\n\n" + "\n".join(blocking[:12]))

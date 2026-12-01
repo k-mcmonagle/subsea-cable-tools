@@ -630,6 +630,11 @@ class SubseaCableTools:
             try:
                 from .workbench.workbench_dock import WorkbenchDock
                 self.workbench_dock = WorkbenchDock(self.iface)
+                rpl = self.workbench_dock.rpl_panel
+                assemblies = self.workbench_dock.assembly_panel
+                for signal in (rpl.model_changed, rpl.rpls_changed, rpl.fits_changed, assemblies.assembly_saved,
+                               assemblies.assemblies_changed, assemblies.event_rules_changed):
+                    signal.connect(self._workbench_event_sources_changed)
             except Exception:
                 self.workbench_dock = None
                 self._report_open_failure("Cable Route Workbench could not be opened.")
@@ -641,6 +646,10 @@ class SubseaCableTools:
                 log_exception("Cable Route Workbench: could not restore the saved window layout")
         self.workbench_dock.show()
         self.workbench_dock.refresh_tree()
+
+    def _workbench_event_sources_changed(self, *_args):
+        if _alive(self.burial_dock):
+            self.burial_dock.workbench_events_changed()
 
     def show_planner(self):
         """Show the spatial Planner dock."""

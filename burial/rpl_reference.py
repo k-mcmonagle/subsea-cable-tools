@@ -192,14 +192,45 @@ def make_table_picker(model, config: Dict, parent=None) -> "RplReferencePicker":
     return picker
 
 
-def rpl_event_rows(model, rpl_id: str, *, events_only=False):
+def leg_stations(route, point_count):
+    """Measured KPs of the positions when this frame has one feature per RPL leg."""
+    offsets = route.feature_offsets_m
+    if not offsets or len(offsets) + 1 != point_count:
+        return []
+    return [route.start_kp_km + d / 1000.0 for d in offsets] + [route.end_kp_km]
+
+
+def measured_landing(route, point, station=None, distance=None):
+    """Use the ordered leg to distinguish repeated locations on the same RPL.
+
+    A station hint is usable only if its actual map position agrees to 10 cm.
+    Another revision, a curved/different leg or an unmatched source uses the
+    ordinary nearest-point measurement with its offset.
+    """
+    hit = route.kp_at_point(point)
+    if hit is None or hit.feature_index < 0:
+        return None, None
+    if station is not None and abs(hit.kp_km - station) > 0.0001:
+        predicted = route.point_at_kp(station, clamp=True)
+        if predicted is not None:
+            separation = distance.measureLine(point, predicted)
+            if 0 <= separation <= 0.1:
+                return station, separation
+    return hit.kp_km, hit.dcc_m
+
+
+def rpl_event_rows(model, rpl_id: str, *, events_only=False, include_remarks=False):
     """``(rows, label)``: every position of a registered RPL as
     :class:`rpl_plan_import.RplRow`, placed on the plan route by seabed
     position (so another revision or route translates correctly).
 
     ``rpl_id`` "" is the plan's own RPL. Raises ValueError.
     """
-    from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransform,
+    from collections import Counter
+    import hashlib
+    import json
+    import math
+    from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsCsException,
                            QgsPointXY)
     from ..workbench.rpl_layer_io import _attr
     from .rereference_qgis import rpl_label
@@ -221,43 +252,68 @@ def rpl_event_rows(model, rpl_id: str, *, events_only=False):
     if layer is None or not layer.isValid():
         raise ValueError(f"The positions of '{rpl_label(rpl)}' could not be opened.")
     wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+    if not layer.crs().isValid():
+        raise ValueError("The registered RPL positions need a valid coordinate reference system.")
     xform = None
     if layer.crs() != wgs84:
         xform = QgsCoordinateTransform(layer.crs(), wgs84, QgsProject.instance())
 
     def number(value, kind):
         try:
-            return kind(value) if value is not None and str(value).strip() != "" else None
-        except (TypeError, ValueError):
+            parsed = kind(value)
+            return parsed if math.isfinite(parsed) else None
+        except (TypeError, ValueError, OverflowError):
             return None
 
+    from ..kp_range_utils import make_distance_area
+    own_events = events_only and target == model.resolved_rpl_id
+    stations = leg_stations(model.route, layer.featureCount()) if own_events else []
+    sequence = set()
     raw = []
     for order, feat in enumerate(layer.getFeatures()):
-        if events_only and not str(_attr(feat, "Event") or "").strip():
+        seq = number(_attr(feat, "SeqNo"), int)
+        if stations:
+            sequence.add(seq)
+        if (events_only and not str(_attr(feat, "Event") or "").strip()
+                and not (include_remarks and str(_attr(feat, "Remarks") or "").strip())):
             continue
         geom = feat.geometry()
         point = None
         if geom is not None and not geom.isEmpty():
-            point = QgsPointXY(geom.asPoint())
-            if xform is not None:
-                try:
+            try:
+                points = geom.asMultiPoint() if geom.isMultipart() else [geom.asPoint()]
+                if len(points) == 1:
+                    point = QgsPointXY(points[0])
+                if point is not None and xform is not None:
                     point = xform.transform(point)
-                except Exception:
+                if point is not None and not (math.isfinite(point.x()) and math.isfinite(point.y())):
                     point = None
-        seq = number(_attr(feat, "SeqNo"), int)
+            except (TypeError, ValueError, QgsCsException):
+                point = None
         raw.append((seq if seq is not None else order, order, feat, point))
     raw.sort(key=lambda r: (r[0], r[1]))
+    if stations and sequence != set(range(len(stations))):
+        stations = []
+    distance = make_distance_area(wgs84, QgsProject.instance().transformContext()) if stations else None
+    positions = Counter(number(_attr(feat, "PosNo"), int) for _, _, feat, _ in raw) if events_only else {}
     rows = []
     for index, (_seq, _order, feat, point) in enumerate(raw):
         row = RplRow(seq=index, pos_no=number(_attr(feat, "PosNo"), int),
                      event=str(_attr(feat, "Event") or "").strip(),
                      remarks=str(_attr(feat, "Remarks") or "").strip(),
                      stated_kp=number(_attr(feat, "DistCumulative"), float))
+        if events_only:
+            # PosNo is the Workbench document identity. A changed label, or a
+            # replacement of a row without a unique position, warrants fresh review.
+            identity = [row.pos_no, row.event or row.remarks]
+            if row.pos_no is None or positions[row.pos_no] > 1:
+                identity.extend([int(feat.id()), (point.x(), point.y()) if point is not None else None])
+            row.display_key = "rpl:" + hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
         if point is not None:
-            hit = model.route.kp_at_point(point)
-            if hit is not None and hit.feature_index >= 0:
-                row.kp = round(float(hit.kp_km), 6)
-                row.offset_m = float(hit.dcc_m)
+            kp, offset = measured_landing(model.route, point, stations[_seq] if stations else None, distance)
+            if kp is not None:
+                row.kp = round(float(kp), 6)
+                row.offset_m = float(offset)
         rows.append(row)
     if events_only:
         return rows, rpl_label(rpl)

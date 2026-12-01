@@ -32,6 +32,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Burial Planner — section notes and history:** add named note columns, follow splits, merges and removals by KP range, and inspect earlier values in the change log. New and existing schema 13 plans remain shareable with earlier editors, and named columns or per-tool slope limits offer a separate, checked schema 14 working copy.
 - **Burial Planner — profile guides (beta — check outputs):** display BAS burial and cover predictions as steps or bands, preview BAS edits, and optionally show predictions and target against bathymetry. Slope plots can show manual limits or the assigned tool configuration’s pitch and cross-tilt limits.
+- Burial Planner depth guides recognise one-sided BAS values such as `<0.5 m` and `2+`, distinguish strict and inclusive limits, and can show a BAS target alongside the plan target. A separate seabed strip shows polygon-derived BAS classes by KP.
+- Burial Planner can review individual RPL events, remarks and fitted assembly bodies for each plan and RPL revision. The review shows the classification basis and both source and measured plan KPs.
 
 ### Changed
 

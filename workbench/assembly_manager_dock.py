@@ -77,6 +77,7 @@ class AssemblyManagerPanel(QWidget):
 
     assembly_saved = pyqtSignal(str)   # assembly_id
     assemblies_changed = pyqtSignal()  # library membership changed
+    event_rules_changed = pyqtSignal()
 
     def __init__(self, iface, parent=None, embedded=False):
         super().__init__(parent)
@@ -680,6 +681,7 @@ class AssemblyManagerPanel(QWidget):
         dialog = EventRulesDialog(self.store.list_event_rules(), parent=self)
         if qt_exec(dialog) == DIALOG_ACCEPTED:
             self.store.save_event_rules(dialog.result_rules())
+            self.event_rules_changed.emit()
             QMessageBox.information(self, "Event rules", "Rules saved.")
 
     def _reset_event_rules(self):
@@ -693,6 +695,7 @@ class AssemblyManagerPanel(QWidget):
         if answer != QMessageBox.StandardButton.Yes:
             return
         self.store.seed_default_event_rules()
+        self.event_rules_changed.emit()
         QMessageBox.information(self, "Event rules", "Rules reset to defaults.")
 
     # ----------------------------------------------------------- selection --

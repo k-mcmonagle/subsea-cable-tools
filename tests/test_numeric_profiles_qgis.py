@@ -120,6 +120,9 @@ class NumericQgisTests(unittest.TestCase):
         self.assertEqual([(r["start_kp"], r["end_kp"]) for r in rows],
                          [(10.25, 10.5), (10.5, 11.5), (11.5, 12.5), (12.5, 13.5), (13.5, 14)])
         self.assertEqual(rows[2]["values"], {"investigation": "Fine", "soil_layer": "Coarse"})
+        from ..burial.profile_guides import surface_class_runs
+        self.assertEqual(surface_class_runs(rows, "investigation"), ([(10.5, 12.5, "Fine")], ""))
+        self.assertEqual(surface_class_runs(rows, "soil_layer"), ([(11.5, 13.5, "Coarse")], ""))
         self.assertIn("Overlap", rows[2]["notes"])
         self.assertIn("boundary", rows[2]["notes"])
         self.assertIn("Gap", rows[-1]["notes"])

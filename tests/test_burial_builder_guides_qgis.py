@@ -333,3 +333,61 @@ class BuilderGuideTests(unittest.TestCase):
             QApplication.processEvents()
             dock._refresh_depth_guides()
             self.assertIsNone(ground.items["burial"][0].yData)
+
+    def test_limits_bas_target_and_surface_strip_survive_older_guide_edits(self):
+        from ..qgis_compat import DIALOG_ACCEPTED
+        from ..burial import burial_dock
+
+        with _Harness() as h:
+            dock, model = h.dock, h.dock.model
+            model.update_plan({"scope_start_kp": 0, "scope_end_kp": 6, "target_burial_m": 3})
+            columns = [bas_model.make_column("Required depth", bas_model.KIND_NUMBER),
+                       bas_model.make_column("Surface material")]
+            rows = [{"start_kp": a, "end_kp": b, "values": {"required_depth": val, "surface_material": label}}
+                    for a, b, val, label in [(0, 2, "<0.5", "Fine sediment"), (2, 4, "1-2", "Coarse sediment"),
+                                             (4, 6, ">2", "Rock and hard ground")]]
+            self.assertTrue(model.save_bas(rows, columns=columns))
+            dock.bas_tab.refresh()
+
+            def pick(dialog):
+                controls = dialog.depth_controls["bas_target"]
+                controls["value"].setCurrentIndex(controls["value"].findData("required_depth"))
+                controls["ground"].setChecked(True)
+                controls["long"].setChecked(True)
+                dialog.surface.setCurrentIndex(dialog.surface.findData("surface_material"))
+                return DIALOG_ACCEPTED
+
+            with patch.object(burial_dock, "qt_exec", side_effect=pick):
+                dock.edit_profile_guides()
+            saved = json.loads(h.store.get_plan(model.plan_id)["params_json"])
+            self.assertNotIn("bas_target", saved["profile_guides"])
+            self.assertEqual(saved["profile_bas_display"]["surface_class"], "surface_material")
+            self.assertTrue(model.update_gen_params({"profile_guides": {"target": {"ground": True}}}, stale=False))
+            QApplication.processEvents()  # The ground tab refreshes the plan's own numeric target.
+            dock._guide_profile = PlanProfile(kps=[0, 1, 2, 3, 4, 5, 6], depths=[10, 11, 12, None, 14, 15, 16])
+            dock._refresh_depth_guides()
+            ground = dock.ground_tab.plot
+            bathy = dock.profile.guides
+            self.assertEqual(ground.guides.readout(0.5), ["BAS target < 0.5 m"])
+            self.assertEqual(ground.guides.readout(4.5), ["BAS target > 2 m"])
+            self.assertEqual(bathy.readout(3), [])
+            self.assertEqual(list(bathy.limit_items["bas_target", ">"][0].yData), [16, 17, 18])
+            self.assertEqual(list(bathy.limit_items["bas_target", ">"][1].getData()[1]), [17])
+            self.assertEqual(ground._target_m, 3)
+            bar = dock.profile._surface_class_bar
+            self.assertEqual([e.label for e in bar.layer.events], [r["values"]["surface_material"] for r in rows])
+            self.assertFalse(model.ground_units)
+            bas = dock.bas_tab
+            QApplication.processEvents()
+            bas.table.item(0, 3).setText("Subcropping rock")
+            bas.table.item(0, 2).setText("greater than 0.75 metres")
+            QApplication.processEvents()
+            self.assertEqual(bar.layer.events[0].label, "Subcropping rock")
+            with patch.object(QMessageBox, "question", side_effect=AssertionError("recognised BAS depth")):
+                bas._apply()
+            self.assertEqual(model.bas_rows[0]["values"]["required_depth"], "greater than 0.75 metres")
+            model.create_plan("No mapped fields", "plough")
+            QApplication.processEvents()
+            dock._refresh_depth_guides()
+            self.assertTrue(bar.isHidden())
+            self.assertIsNone(ground.guides.limit_items["bas_target", ">"][0].yData)

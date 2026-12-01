@@ -5,54 +5,130 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 import math
 import re
+from typing import NamedTuple, Optional
+import unicodedata
 
 from ..slope_utils import contiguous_runs
 from . import schema, tools
 
 
-DEPTH_LABELS = {"burial": "Predicted burial / lowering", "cover": "Predicted cover", "target": "Target burial"}
-DEPTH_COLORS = {"burial": "#8046a5", "cover": "#b45013", "target": "#1b7f3b"}
+BAS_DEPTHS = ("burial", "cover", "bas_target")
+DEPTH_LABELS = {"burial": "Predicted burial / lowering", "cover": "Predicted cover",
+                "bas_target": "BAS target", "target": "Plan target burial"}
+DEPTH_COLORS = {"burial": "#8046a5", "cover": "#b45013", "bas_target": "#006b86", "target": "#1b7f3b"}
 SLOPE_FIELDS = {"up": "max_upslope_deg", "down": "max_downslope_deg", "cross": "max_cross_tilt_deg"}
 _NUMBER = r"(?:\d+(?:[.,]\d*)?|[.,]\d+)"
-_BAND = re.compile(rf"({_NUMBER})\s*m?(?:\s*(?:-|–|—|to)\s*({_NUMBER})\s*m?)?", re.I)
+_UNIT = r"(?:m|metres?|meters?)"
+_VALUE = rf"({_NUMBER})\s*(?:{_UNIT})?"
+_SCALAR = re.compile(_VALUE, re.I)
+_INTERVAL = re.compile(rf"(≥|>=|>)?\s*{_VALUE}\s*(?:-|to)\s*(≤|<=|<)?\s*{_VALUE}", re.I)
+_BETWEEN = re.compile(rf"between\s+{_VALUE}\s+and\s+{_VALUE}", re.I)
+_PREFIX = {
+    "<": r"<|less than|under|shallower than", ">": r">|greater than|more than|over|deeper than",
+    "≤": r"≤|<=|at most|up to|(?:no|not) (?:more|greater) than|less than or equal to|maximum(?: of)?|max\.?",
+    "≥": r"≥|>=|at least|(?:no|not) less than|greater than or equal to|minimum(?: of)?|min\.?",
+}
+_SUFFIX = {"≤": r"or less|or shallower|or lower|max(?:imum)?\.?",
+           "≥": r"or more|or deeper|or greater|and over|min(?:imum)?\.?|\+"}
+_QUALIFIED = [(op, re.compile(rf"(?:{words})\s*{_VALUE}", re.I)) for op, words in _PREFIX.items()]
+_QUALIFIED.extend((op, re.compile(rf"{_VALUE}\s*(?:{words})", re.I)) for op, words in _SUFFIX.items())
+_DASHES = str.maketrans("‐‑‒–—−", "------")
+
+
+class DepthBand(NamedTuple):
+    low: Optional[float]
+    high: Optional[float]
+    low_closed: bool = True
+    high_closed: bool = True
+
+    @property
+    def limit(self):
+        if self.low is None:
+            return "≤" if self.high_closed else "<"
+        if self.high is None:
+            return "≥" if self.low_closed else ">"
+        return ""
+
+    def label(self):
+        if self.limit:
+            value = self.high if self.low is None else self.low
+            return f"{self.limit} {value:g} m"
+        if self.low == self.high:
+            return f"{self.low:g} m"
+        if self.low_closed and self.high_closed:
+            return f"{self.low:g} to {self.high:g} m"
+        return f"{self.low:g} {'≤' if self.low_closed else '<'} depth {'≤' if self.high_closed else '<'} {self.high:g} m"
+
+
+def _bounded(lo, hi, low_closed=True, high_closed=True):
+    if not math.isfinite(hi) or lo > hi or (lo == hi and not (low_closed and high_closed)):
+        return None
+    return DepthBand(lo, hi, low_closed, high_closed)
+
+
+def _depth_cell(value):
+    text = unicodedata.normalize("NFKC", str(value if value is not None else "")).translate(_DASHES)
+    text = " ".join(text.lower().split())
+    text = re.sub(r"([<>])\s+=", r"\1=", text)
+    match = _SCALAR.fullmatch(text)
+    if match:
+        n = float(match[1].replace(",", "."))
+        return _bounded(n, n)
+    match = _INTERVAL.fullmatch(text)
+    if match:
+        return _bounded(float(match[2].replace(",", ".")), float(match[4].replace(",", ".")),
+                        match[1] != ">", match[3] != "<")
+    match = _BETWEEN.fullmatch(text)
+    if match:
+        lo = float(match[1].replace(",", "."))
+        hi = float(match[2].replace(",", "."))
+        return _bounded(lo, hi)
+    # A plus can also appear between the number and the unit ("2+ m").
+    text = re.sub(rf"\+\s*({_UNIT})$", r" \1+", text)
+    for op, pattern in _QUALIFIED:
+        match = pattern.fullmatch(text)
+        if match:
+            n = float(match[1].replace(",", "."))
+            if not math.isfinite(n) or (op == "<" and n == 0):
+                return None
+            if op in ("<", "≤"):
+                return DepthBand(None, n, high_closed=op == "≤")
+            return DepthBand(n, None, low_closed=op == "≥")
+    return None
 
 
 def depth_band(value, upper=None):
-    """Metres, positive down. A mapped maximum column requires both cells."""
-    match = _BAND.fullmatch(str(value if value is not None else "").strip())
-    if not match:
+    """Positive-down metres. Preserve one-sided and strict limits explicitly."""
+    lower = _depth_cell(value)
+    if upper is None:
+        return lower
+    higher = _depth_cell(upper)
+    if not str(upper).strip():
+        return lower if lower and lower.low != lower.high else None
+    if value is None or not str(value).strip():
+        return higher if higher and higher.low != higher.high else None
+    if not lower or not higher or lower.low is None or higher.high is None:
         return None
-    lo = float(match[1].replace(",", "."))
-    hi = float((match[2] or match[1]).replace(",", "."))
-    if upper is not None:
-        other = _BAND.fullmatch(str(upper).strip())
-        if not other or match[2] or other[2]:
-            return None
-        hi = float(other[1].replace(",", "."))
-    return (lo, hi) if math.isfinite(hi) and 0 <= lo <= hi else None
+    if lower.high not in (None, lower.low) or higher.low not in (None, higher.high):
+        return None
+    return _bounded(lower.low, higher.high, lower.low_closed, higher.high_closed)
 
 
-def prediction_runs(rows, mapping, scope=None):
-    """Unambiguous (start, end, minimum, maximum) runs and omission counts."""
-    low, high = mapping.get("value"), mapping.get("maximum")
-    if not low:
-        return [], ""
+def _unique_runs(values, scope, conflict_label):
+    """Sweep once. Agreement extends a run, disagreement leaves a gap."""
     changes = defaultdict(list)
     invalid = 0
-    for row in rows:
-        cells = row.get("values") or {}
-        value = cells.get(low, "")
-        upper = cells.get(high, "") if high else None
-        if not str(value).strip() and not str(upper or "").strip():
-            continue
-        band = depth_band(value, upper)
+    for row, band in values:
         a, b = row.get("start_kp"), row.get("end_kp")
-        if band is None or a is None or b is None or not (math.isfinite(a) and math.isfinite(b) and a < b):
+        if a is None or b is None or not (math.isfinite(a) and math.isfinite(b) and a < b):
             invalid += 1
             continue
         if scope:
             a, b = max(a, scope[0]), min(b, scope[1])
         if a < b:
+            if band is None:
+                invalid += 1
+                continue
             changes[a].append((band, 1))
             changes[b].append((band, -1))
     runs, counts = [], {}
@@ -61,10 +137,10 @@ def prediction_runs(rows, mapping, scope=None):
     for kp in sorted(changes):
         if len(counts) == 1:
             band = next(iter(counts))
-            if runs and runs[-1][1] == previous and runs[-1][2:] == band:
-                runs[-1] = (runs[-1][0], kp, *band)
+            if runs and runs[-1][1] == previous and runs[-1][2] == band:
+                runs[-1] = (runs[-1][0], kp, band)
             else:
-                runs.append((previous, kp, *band))
+                runs.append((previous, kp, band))
         elif counts:
             conflict += kp - previous
         for band, increment in changes[kp]:
@@ -76,11 +152,40 @@ def prediction_runs(rows, mapping, scope=None):
     if invalid:
         issues.append(f"{invalid} incomplete or invalid row(s)")
     if conflict:
-        issues.append(f"{conflict:g} km with conflicting predictions")
+        issues.append(f"{conflict:g} km with conflicting {conflict_label}")
     return runs, ", ".join(issues)
 
 
-def plot_band(runs, profile=None, coverage=None):
+def prediction_runs(rows, mapping, scope=None):
+    low, high = mapping.get("value"), mapping.get("maximum")
+    if not low:
+        return [], ""
+
+    def values():
+        for row in rows:
+            cells = row.get("values") or {}
+            first, second = cells.get(low, ""), cells.get(high, "") if high else None
+            if any(v is not None and str(v).strip() for v in (first, second)):
+                yield row, depth_band(first, second)
+    return _unique_runs(values(), scope, "predictions")
+
+
+def surface_class_runs(rows, column, scope=None):
+    labels = {}
+
+    def values():
+        for row in rows:
+            value = (row.get("values") or {}).get(column)
+            label = str(value).strip() if value is not None else ""
+            if label:
+                key = " ".join(label.casefold().split())
+                labels.setdefault(key, label)
+                yield row, key
+    runs, issue = _unique_runs(values(), scope, "surface classes")
+    return [(a, b, labels[key]) for a, b, key in runs], issue
+
+
+def plot_band(runs, profile=None, coverage=None, markers=None):
     """Step edges, or the same offsets below a positive-down sampled seabed.
 
     Interpolate at BAS boundaries inside a valid survey run. Keep each
@@ -99,6 +204,8 @@ def plot_band(runs, profile=None, coverage=None):
             xs.extend((a, b))
             low.extend((lo, lo))
             high.extend((hi, hi))
+            if markers is not None:
+                markers.append(((a + b) / 2, lo))
         return xs, low, high
     ends = [b for _a, b, _lo, _hi in runs]
     kps, depths = profile.kps, profile.depths
@@ -123,6 +230,9 @@ def plot_band(runs, profile=None, coverage=None):
             xs.extend([a, *kps[left:right], b])
             low.extend(d + lo for d in baseline)
             high.extend(d + hi for d in baseline)
+            if markers is not None:
+                mid = (a + b) / 2
+                markers.append((mid, profile.depth_at(mid) + lo))
             last_end = b
     return xs, low, high
 

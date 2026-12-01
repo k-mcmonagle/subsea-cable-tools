@@ -465,6 +465,7 @@ class BurialProfileWidget(QWidget):
         self._linked_plots = [self.plot, self.slope_plot]
         self._event_lane = None
         self._cable_type_bar = None
+        self._surface_class_bar = None
         self._lane_enabled = False
         self._lane_content = None
         self._event_rows, self._section_rows = [], []
@@ -935,6 +936,19 @@ class BurialProfileWidget(QWidget):
             self._cable_type_bar.kpHovered.connect(self._hover_at_kp)
             self._cable_type_bar.kpClicked.connect(self.kpClicked)
         self._cable_type_bar.set_ranges(ranges, layer_colours)
+
+    def set_surface_classes(self, ranges, classes):
+        if self._surface_class_bar is None:
+            if not ranges:
+                return
+            from .profile_panels import SurfaceClassBar
+            self._surface_class_bar = SurfaceClassBar()
+            self.link_kp_plot(self._surface_class_bar)
+            index = sum(bar is not None for bar in (self._event_lane, self._cable_type_bar))
+            self.layout().insertWidget(index, self._surface_class_bar)
+            self._surface_class_bar.kpHovered.connect(self._hover_at_kp)
+            self._surface_class_bar.kpClicked.connect(self.kpClicked)
+        self._surface_class_bar.set_ranges(ranges, classes)
 
     def set_event_lane_visible(self, visible):
         if visible and self._event_lane is None:
@@ -1991,9 +2005,10 @@ class BurialProfileWidget(QWidget):
         self._vline.setVisible(True)
         self._slope_vline.setPos(kp)
         self._slope_vline.setVisible(True)
-        if self._cable_type_bar is not None and not self._cable_type_bar.isHidden():
-            self._cable_type_bar.cursor.setValue(kp)
-            self._cable_type_bar.cursor.show()
+        for bar in (self._cable_type_bar, self._surface_class_bar):
+            if bar is not None and not bar.isHidden():
+                bar.cursor.setValue(kp)
+                bar.cursor.show()
         lines = [f"KP {schema.format_kp(kp)}"]
         if depth is not None:
             lines.append(f"Depth {depth:.1f} m")
@@ -2013,6 +2028,7 @@ class BurialProfileWidget(QWidget):
                         lines.append(fmt.format(value))
         else:
             depth = sum(self.plot.viewRange()[1]) / 2.0
+        lines.extend(self.guides.readout(kp))
         lines.extend(self.overlay_labels_at(kp)[:4])
         self._readout.setText("\n".join(lines))
         self._readout.setPos(kp, depth)
@@ -2027,8 +2043,9 @@ class BurialProfileWidget(QWidget):
         if kp is None:
             self._vline.setVisible(False)
             self._slope_vline.setVisible(False)
-            if self._cable_type_bar is not None:
-                self._cable_type_bar.cursor.hide()
+            for bar in (self._cable_type_bar, self._surface_class_bar):
+                if bar is not None:
+                    bar.cursor.hide()
             self._readout.setVisible(False)
             return
         self._hover_at_kp(kp)

@@ -17,30 +17,8 @@ from . import schema
 
 
 def read_rpl_lane_events(model):
-    from ..span_analysis.events import GROUP_ALTER, GROUP_BODIES, GROUP_CROSSINGS, rpl_point_event
-    from ..workbench.assembly_model import EventClassifier
-    from ..plugin_log import log_exception
-    from .rpl_reference import rpl_event_rows
-
-    rows, _ = rpl_event_rows(model, "", events_only=True)
-    try:
-        classifier = EventClassifier(model.workbench_store.list_event_rules())
-    except Exception:
-        log_exception("Burial Planner: using default RPL event rules")
-        classifier = EventClassifier.with_defaults()
-    entries = []
-    for row in rows:
-        if _finite_kp(row.kp) is None:
-            continue
-        event = rpl_point_event(row.event, row.kp, row.stated_kp, row.pos_no,
-                                row.remarks, classifier.classify, f"rpl:{row.seq}")
-        if event.kind == "repeater":
-            category = "repeater"
-            event.priority = 5
-        else:
-            category = event.group if event.group in (GROUP_ALTER, GROUP_BODIES, GROUP_CROSSINGS) else "other"
-        entries.append((category, event))
-    return entries
+    from .rpl_lane import read_rpl_lane_events as read
+    return read(model)
 
 
 def _finite_kp(value):
@@ -140,38 +118,35 @@ class PlanEventLane(_ProfileLane):
         self._set_entries(entries)
 
 
-class CableTypeBar(_ProfileLane):
-    """One read-only row of contiguous RPL cable types at the plan's KPs."""
+class _ClassBar(_ProfileLane):
+    """A KP-aligned categorical strip with no depth dimension."""
 
-    def __init__(self):
+    def __init__(self, title):
         super().__init__()
+        self.title = title
         self.layer.set_style(tiers=1)
         self.layer.range_alpha = 255  # The dedicated strip uses the map symbol's RGB on white.
         axis = self.getAxis("left")
         axis.setStyle(showValues=True, tickLength=0, tickTextOffset=2, tickFont=self.layer.font)
         axis.setTextPen(pg.mkPen("#444"))
-        axis.setTicks([[(0.5, "Cable type")]])
+        axis.setTicks([[(0.5, title)]])
         self.cursor = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#444", style=Qt.PenStyle.DashLine))
         self.addItem(self.cursor, ignoreBounds=True)
         self.cursor.setZValue(10)
         self.cursor.hide()
         self._starts = []
 
-    def set_ranges(self, ranges, layer_colours=None):
-        from ..workbench.layer_style import colour_for_cable_type, user_cable_type_colours
-        palette = user_cable_type_colours() if ranges else {}
-        layer_colours = layer_colours or {}
+    def _set_ranges(self, ranges, colour_for, source, group):
         entries = []
         for start, end, label in ranges:
-            colour = layer_colours.get(label) or colour_for_cable_type(label, palette)
-            rgb = QColor(colour).getRgb()[:3]
+            rgb = QColor(colour_for(label)).getRgb()[:3]
             if entries:
                 last = entries[-1]
                 if last.kp_end == start and last.label.casefold() == label.casefold() and last.colour == rgb:
                     start, label = last.kp, last.label
                     entries.pop()
-            detail = f"Cable type: {label}\nKP {start:.3f}–{end:.3f}"
-            entries.append(ProfileEvent(start, end, SRC_RPL, "cable_type", label, detail, rgb))
+            detail = f"{self.title}: {label}\nKP {start:.3f}–{end:.3f}"
+            entries.append(ProfileEvent(start, end, source, group, label, detail, rgb))
         self._set_entries(entries)
         self._starts = [e.kp for e in self.layer.events]
         self.setToolTip("")
@@ -187,6 +162,36 @@ class CableTypeBar(_ProfileLane):
         if i >= 0 and kp <= self.layer.events[i].kp_end:
             return kp, [self.layer.events[i]]
         return kp, []
+
+
+class CableTypeBar(_ClassBar):
+    def __init__(self):
+        super().__init__("Cable type")
+
+    def set_ranges(self, ranges, layer_colours=None):
+        from ..workbench.layer_style import colour_for_cable_type, user_cable_type_colours
+        palette = user_cable_type_colours() if ranges else {}
+        colours = layer_colours or {}
+        self._set_ranges(ranges, lambda label: colours.get(label) or colour_for_cable_type(label, palette),
+                         SRC_RPL, "cable_type")
+
+
+class SurfaceClassBar(_ClassBar):
+    def __init__(self):
+        super().__init__("Seabed")
+        self._previous = None
+
+    def set_ranges(self, ranges, classes):
+        from . import ground_model
+        registry = ground_model.class_lookup(classes)
+        colours = {code: row.get("color") for code, row in registry.items()}
+        if self._previous == (ranges, colours):
+            return
+        self._previous = ranges, colours
+
+        def colour(label):
+            return colours.get(label.casefold()) or ground_model.auto_color(label)
+        self._set_ranges(ranges, colour, SRC_BURIAL, "surface_class")
 
 
 class _WindowRegion(pg.LinearRegionItem):

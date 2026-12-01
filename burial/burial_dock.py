@@ -389,6 +389,7 @@ class BurialPlannerDock(QDockWidget):
         self._lane_rpl_key = None
         self._lane_rpl_rows = []
         self._lane_rpl_issue = ""
+        self.workbench_events_changed = ui_helpers.coalesced(self, self.invalidate_rpl_lane)
         self._lane_filter_menu = StayOpenMenu("Event lane contents", view_menu)
         self._lane_filter_menu.setToolTipsVisible(True)
         view_menu.addMenu(self._lane_filter_menu)
@@ -414,6 +415,8 @@ class BurialPlannerDock(QDockWidget):
             action.toggled.connect(lambda checked, path=setting: QSettings().setValue(path, checked))
             action.toggled.connect(self._refresh_rpl_lane)
             self._rpl_filters[key] = action
+        self._rpl_review = view_menu.addAction("Review RPL events and bodies…", self._review_rpl_events)
+        view_menu.aboutToShow.connect(self._sync_lane_filters)
         view_menu.addAction("Cable type colours…", self._edit_cable_type_colours)
         view_menu.addSeparator()
         self.profile_drag_toggle = view_menu.addAction("Allow event dragging")
@@ -538,6 +541,7 @@ class BurialPlannerDock(QDockWidget):
         self._guides_soon = ui_helpers.coalesced(self, self._refresh_depth_guides)
         self.model.planChanged.connect(self._guides_soon)
         self.model.basChanged.connect(self._guides_soon)
+        self.model.groundChanged.connect(self._guides_soon)
         self.bas_tab.previewChanged.connect(self._guides_soon)
         slope_limits_soon = ui_helpers.coalesced(self, self._refresh_slope_limits)
         for signal in (self.model.planChanged, self.model.sectionsChanged, self.model.toolsChanged):
@@ -1498,21 +1502,42 @@ class BurialPlannerDock(QDockWidget):
         _rows, columns, _draft = self.bas_tab.profile_rows()
         dialog = ProfileGuidesDialog(self.model.profile_guides(), columns, self)
         if qt_exec(dialog) == DIALOG_ACCEPTED and header.get("plan_id") == self.model.plan_id:
-            self.model.update_gen_params({"profile_guides": dialog.settings()}, reason="Profile display guides",
+            values = dialog.settings()
+            # Earlier editors replace profile_guides when saving their dialog.
+            # Keep new display settings in their own sibling dictionary.
+            extra = dict(self.model._display_settings().get("profile_bas_display") or {})
+            extra.update({k: values.pop(k) for k in ("surface_class", "bas_target")})
+            self.model.update_gen_params({"profile_guides": values, "profile_bas_display": extra}, reason="Profile display guides",
                                          stale=False, expected_header=header)
 
     def _refresh_depth_guides(self):
-        from .profile_guides import DEPTH_LABELS, prediction_runs
+        from .profile_guides import BAS_DEPTHS, DEPTH_LABELS, DepthBand, prediction_runs, surface_class_runs
 
         settings = self.model.profile_guides()
         panels = {"ground": {}, "long": {}}
         notices = {"ground": [], "long": []}
         rows, columns, draft = [], [], False
-        if any((settings.get(key) or {}).get(panel) for key in ("burial", "cover") for panel in panels):
+        surface = settings.get("surface_class") or ""
+        if surface or any((settings.get(key) or {}).get(panel) for key in BAS_DEPTHS for panel in panels):
             rows, columns, draft = self.bas_tab.profile_rows()
         keys = {c["key"] for c in columns}
         scope = self.model._scope_bounds()
-        for key in ("burial", "cover"):
+        scope = scope if scope[1] > scope[0] else None
+        ranges, issue = [], ""
+        if surface:
+            if surface in keys:
+                ranges, issue = surface_class_runs(rows, surface, scope)
+                if not ranges and not issue:
+                    issue = "no classified intervals in scope"
+            else:
+                issue = "mapped column missing"
+            for messages in notices.values():
+                if draft:
+                    messages.append("BAS draft")
+                if issue:
+                    messages.append(f"Seabed strip: {issue}")
+        self.profile.set_surface_classes(ranges, self.model.ground_classes)
+        for key in BAS_DEPTHS:
             mapping = settings.get(key) or {}
             visible = [panel for panel in panels if mapping.get(panel)]
             if not visible:
@@ -1520,7 +1545,9 @@ class BurialPlannerDock(QDockWidget):
             if any(key_ not in keys for key_ in (mapping.get("value"), mapping.get("maximum")) if key_):
                 runs, issue = [], "mapped column missing"
             else:
-                runs, issue = prediction_runs(rows, mapping, scope if scope[1] > scope[0] else None)
+                runs, issue = prediction_runs(rows, mapping, scope)
+                if not runs and not issue:
+                    issue = "no values in the plan scope"
             for panel in visible:
                 panels[panel][key] = runs
                 if draft and "BAS draft" not in notices[panel]:
@@ -1528,7 +1555,7 @@ class BurialPlannerDock(QDockWidget):
                 if issue:
                     notices[panel].append(f"{DEPTH_LABELS[key]} omitted: {issue}")
         if settings.get("target", {}).get("long"):
-            panels["long"]["target"] = [(a, b, d, d) for a, b, d in self.model.target_runs() if d is not None and d > 0]
+            panels["long"]["target"] = [(a, b, DepthBand(d, d)) for a, b, d in self.model.target_runs() if d is not None and d > 0]
         ground = self.ground_tab.plot
         previous_max = ground.guides.maximum
         ground.guides.set_runs(panels["ground"], notices=notices["ground"])
@@ -1891,6 +1918,7 @@ class BurialPlannerDock(QDockWidget):
         notice = self._lane_rpl_issue if has_rpl else "RPL events require a registered plan route."
         self._rpl_notice.setText(notice)
         self._rpl_notice.setVisible(bool(notice))
+        self._rpl_review.setEnabled(has_rpl)
         for action in self._rpl_filters.values():
             action.setEnabled(has_rpl)
 
@@ -1933,27 +1961,86 @@ class BurialPlannerDock(QDockWidget):
         from ..workbench.cable_type_dialog import edit_cable_type_colours
         edit_cable_type_colours(self.model.workbench_store, self)
 
+    def _event_choices(self):
+        by_revision = self.model._display_settings().get("rpl_event_display") if self.model.plan else None
+        return by_revision if isinstance(by_revision, dict) else {}
+
+    def _event_groups(self):
+        return {key for key, action in self._rpl_filters.items() if action.isChecked()}
+
+    def invalidate_rpl_lane(self, *_args):
+        self._lane_rpl_key = None
+        if self.model.workbench_store is not None:
+            self.model.workbench_store.clear_cache()
+        self._refresh_rpl_lane()
+
+    def _review_rpl_events(self):
+        from .profile_panels import read_rpl_lane_events
+        from .rpl_event_review import EventReviewDialog
+
+        revision = self.model.resolved_rpl_id
+        if not (self.model.plan and self.model.route is not None and revision):
+            return
+        header = dict(self.model.plan)
+        by_revision = dict(self._event_choices())
+        config = by_revision.get(revision) or {}
+        try:
+            self.model.workbench_store.clear_cache()
+            rows = read_rpl_lane_events(self.model)
+            dialog = EventReviewDialog(self.model, rows, self._event_groups(), config, self)
+        except Exception as exc:
+            log_exception("Burial Planner: could not review the plan RPL")
+            QMessageBox.warning(self, "Review RPL events", str(exc))
+            return
+        if qt_exec(dialog) != DIALOG_ACCEPTED or self.model.plan_id != header["plan_id"] or self.model.resolved_rpl_id != revision:
+            return
+        chosen = dialog.choices()
+        if chosen != {"fit_id": config.get("fit_id") or "", "overrides": config.get("overrides") or {}}:
+            by_revision[revision] = dict(config, **chosen)
+            if not self.model.update_gen_params({"rpl_event_display": by_revision}, reason="Profile RPL event choices",
+                                                stale=False, expected_header=header):
+                return
+        self._lane_rpl_key = None
+        if self.event_lane_toggle.isChecked():
+            self._refresh_rpl_lane()
+        else:
+            self.event_lane_toggle.setChecked(True)
+
     def _refresh_rpl_lane(self, *_args):
-        selected = {key for key, action in self._rpl_filters.items() if action.isChecked()}
-        if not (self.event_lane_toggle.isChecked() and selected
+        selected = self._event_groups()
+        config = self._event_choices().get(self.model.resolved_rpl_id) or {}
+        overrides = config.get("overrides") or {}
+        fit_id = config.get("fit_id") or ""
+        if not (self.event_lane_toggle.isChecked() and (selected or any(overrides.values()))
                 and self.model.route is not None and self.model.resolved_rpl_id):
             self._lane_rpl_key = None
             self._lane_rpl_rows = []
             self._lane_rpl_issue = ""
             self.profile.set_rpl_lane_events([])
             return
-        key = (self.model.route, self.model.resolved_rpl_id)
+        key = (self.model.route, self.model.resolved_rpl_id, fit_id)
         if key != self._lane_rpl_key:
             from .profile_panels import read_rpl_lane_events
             try:
                 self._lane_rpl_rows = read_rpl_lane_events(self.model)
-                self._lane_rpl_issue = "" if self._lane_rpl_rows else "No located events in this RPL."
+                self._lane_rpl_issue = ""
             except Exception:
                 log_exception("Burial Planner: could not display the plan RPL events")
                 self._lane_rpl_rows = []
                 self._lane_rpl_issue = "Could not read events from this RPL."
+            if fit_id:
+                from .rpl_lane import read_fit_bodies
+                try:
+                    fitted, warning = read_fit_bodies(self.model, fit_id)
+                    self._lane_rpl_rows.extend(fitted)
+                    self._lane_rpl_issue = " ".join(filter(None, (self._lane_rpl_issue, warning)))
+                except Exception:
+                    log_exception("Burial Planner: could not display the selected assembly fit")
+                    self._lane_rpl_issue = "Assembly fit unavailable. Review RPL events and bodies to choose a source."
+            if not self._lane_rpl_issue and not any(r.event for r in self._lane_rpl_rows):
+                self._lane_rpl_issue = "No located events. Open Review RPL events and bodies to inspect the source."
             self._lane_rpl_key = key
-        self.profile.set_rpl_lane_events([event for group, event in self._lane_rpl_rows if group in selected])
+        self.profile.set_rpl_lane_events([r.event for r in self._lane_rpl_rows if r.shown(overrides, selected, fit_id)])
 
     def _refresh_profile_sections(self) -> None:
         self.profile.set_sections(self.model.sections)

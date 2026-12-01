@@ -243,6 +243,126 @@ class ProfileLayoutTests(unittest.TestCase):
         self.assertFalse(lane.layer.events)
         self.assertTrue(lane.isHidden())
 
+    def test_review_rpl_remarks_and_reverse_fitted_bodies_by_revision(self):
+        from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform
+        from ..burial import burial_dock
+        from ..burial.analysis_task import build_route_frame
+        from ..qgis_compat import DIALOG_ACCEPTED
+        from ..workbench import assembly_model as am
+
+        d, model = self.dock, self.dock.model
+        points = QgsVectorLayer("Point?crs=EPSG:3857&field=PosNo:integer&field=Event:string&field=Remarks:string"
+                                "&field=DistCumulative:double&field=CableDistCumulative:double", "positions", "memory")
+        coords = [QgsPointXY(0.01 * i, 0) for i in range(4)]
+        to_points = QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:4326"), points.crs(), QgsProject.instance())
+        for i, (label, remark) in enumerate((("RPT01", ""), ("", "Wet splice candidate"), ("Repair planned", ""),
+                                             ("JT2", ""), ("EQ8", ""), ("EQ3", ""))):
+            feature = QgsFeature(points.fields())
+            if i < len(coords):
+                feature.setGeometry(QgsGeometry.fromPointXY(to_points.transform(coords[i])))
+            elif i == 4:
+                feature.setGeometry(QgsGeometry.fromPointXY(to_points.transform(QgsPointXY(.031, .001))))
+            feature.setAttributes([i + 1, label, remark, 100 + i, i])
+            points.dataProvider().addFeatures([feature])
+        lines = QgsVectorLayer("LineString?crs=EPSG:4326", "legs", "memory")
+        for a, b in zip(coords, coords[1:]):
+            feature = QgsFeature()
+            feature.setGeometry(QgsGeometry.fromPolylineXY([a, b]))
+            lines.dataProvider().addFeatures([feature])
+        route, _ = build_route_frame(lines, QgsProject.instance(), start_kp_km=20)
+        # The registered document extends beyond the plan's measured frame.
+        extension = QgsFeature()
+        extension.setGeometry(QgsGeometry.fromPolylineXY([coords[-1], QgsPointXY(.031, .001)]))
+        lines.dataProvider().addFeatures([extension])
+        store = Mock()
+        store.gpkg_path = ""
+        store.get_rpl.return_value = {"rpl_id": "revA", "name": "Test route", "points_layer": "p", "lines_layer": "l"}
+        store.open_layer.side_effect = {"p": points, "l": lines}.get
+        store.list_event_rules.return_value = []
+        assembly = am.Assembly(name="Wet plant", items=[
+            am.AssemblyItem(kind=am.KIND_SECTION, name="Cable", length_m=500),
+            am.AssemblyItem(kind=am.KIND_BODY, name="RPT01"),
+            am.AssemblyItem(kind=am.KIND_SECTION, name="Cable", length_m=5000),
+            am.AssemblyItem(kind=am.KIND_BODY, name="EQ4")])
+        header, items = am.assembly_to_rows(assembly)
+        store.get_assembly.return_value = header, items
+        store.list_assemblies.return_value = [header]
+        store.list_fits.return_value = [{"fit_id": "fit", "assembly_id": header["assembly_id"], "direction": -1,
+                                        "anchor_kp_km": 103.0, "anchor_cable_dist_m": 0.0}]
+
+        def review(dialog):
+            table = dialog.model
+            self.assertEqual([r.label for r in table.rows if r.shown({}, table.groups, "")], ["RPT01", "JT2"])
+            self.assertEqual(table.rows[2].basis, "Unclassified")
+            self.assertGreater(table.rows[4].offset_m, 25)
+            self.assertTrue(table.rows[4].shown({table.rows[4].key: True}, table.groups, ""))
+            self.assertIsNone(table.rows[-1].event)
+            dialog.fit.setCurrentIndex(dialog.fit.findData("fit"))
+            self.assertTrue(any(r.source == "Assembly fit" for r in table.rows), dialog.status.text())
+            fit = next(r for r in table.rows if r.source == "Assembly fit" and r.label == "RPT01")
+            self.assertAlmostEqual(fit.stated_kp, 102.5)
+            self.assertAlmostEqual(fit.event.kp, route.kp_at_point(QgsPointXY(.025, 0)).kp_km, places=5)
+            self.assertIsNone(table.rows[-1].event)
+            self.assertIn("off the route", dialog.status.text())
+            dialog.search.setText("Wet splice")
+            self.assertEqual(dialog.proxy.rowCount(), 1)
+            remark = table.rows[1]
+            self.assertFalse(remark.shown({}, table.groups, "fit"))
+            self.assertTrue(dialog.proxy.setData(dialog.proxy.index(0, 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole))
+            self.assertTrue(remark.shown(table.overrides, table.groups, "fit"))
+            dialog.table.selectRow(0)
+            dialog._set_selected(None)
+            self.assertNotIn(remark.key, table.overrides)
+            dialog._set_selected(True)
+            self.assertTrue(remark.shown(table.overrides, table.groups, "fit"))
+            self.assertFalse(table.rows[0].shown(table.overrides, table.groups, "fit"))
+            return DIALOG_ACCEPTED
+
+        with patch.object(model, "route", route), patch.object(model, "resolved_rpl_id", "revA"), \
+                patch.object(model, "workbench_store", store), patch.object(burial_dock, "qt_exec", side_effect=review):
+            d._review_rpl_events()
+            self.assertEqual({event.label for event in self.profile._event_lane.layer.events},
+                             {"Wet splice candidate", "RPT01 (fit)"})
+            self.assertEqual(d._event_choices()["revA"]["fit_id"], "fit")
+            self.assertFalse(model.events)
+            model.resolved_rpl_id = "revB"
+            d._refresh_rpl_lane()
+            self.assertEqual({event.label for event in self.profile._event_lane.layer.events}, {"RPT01", "JT2"})
+
+    def test_rpl_and_fit_bodies_on_a_return_leg_keep_its_measured_kp(self):
+        from types import SimpleNamespace
+        from ..burial.analysis_task import build_route_frame
+        from ..burial.rpl_lane import read_fit_bodies, read_rpl_lane_events
+        from ..workbench import assembly_model as am
+
+        coords = [QgsPointXY(0, 0), QgsPointXY(.01, 0), QgsPointXY(0, 0)]
+        points = QgsVectorLayer("Point?crs=EPSG:4326&field=SeqNo:integer&field=PosNo:integer&field=Event:string"
+                                "&field=DistCumulative:double&field=CableDistCumulative:double", "positions", "memory")
+        legs = QgsVectorLayer("LineString?crs=EPSG:4326&field=SeqNo:integer", "legs", "memory")
+        for i, p in enumerate(coords):
+            f = QgsFeature(points.fields())
+            f.setAttributes([i, i + 1, "EQ2" if i == 2 else "", 100 + i, i])
+            f.setGeometry(QgsGeometry.fromPointXY(p))
+            points.dataProvider().addFeatures([f])
+            if i:
+                leg = QgsFeature(legs.fields())
+                leg.setAttributes([i - 1])
+                leg.setGeometry(QgsGeometry.fromPolylineXY([coords[i - 1], p]))
+                legs.dataProvider().addFeatures([leg])
+        route, _ = build_route_frame(legs, QgsProject.instance(), start_kp_km=10)
+        store = Mock()
+        store.list_event_rules.return_value = []
+        store.get_rpl.return_value = {"rpl_id": "r", "points_layer": "p", "lines_layer": "l"}
+        store.open_layer.side_effect = {"p": points, "l": legs}.get
+        model = SimpleNamespace(route=route, resolved_rpl_id="r", workbench_store=store)
+        self.assertAlmostEqual(read_rpl_lane_events(model)[0].event.kp, route.end_kp_km, places=5)
+        assembly = am.Assembly(name="Return leg", items=[am.AssemblyItem(kind=am.KIND_SECTION, length_m=1500),
+                                                        am.AssemblyItem(kind=am.KIND_BODY, name="Joint 2")])
+        store.get_assembly.return_value = am.assembly_to_rows(assembly)
+        store.list_fits.return_value = [{"fit_id": "f", "assembly_id": assembly.assembly_id, "anchor_kp_km": 100}]
+        rows, _warnings = read_fit_bodies(model, "f")
+        self.assertAlmostEqual(rows[0].event.kp, 10 + (route.end_kp_km - 10) * .75, places=5)
+
     def test_cable_type_bar_follows_measured_legs_view_and_map(self):
         from ..qgis_compat import FIELD_TYPE_STRING
         from .test_kp_reference import _FakeWorkbench, _plan_on

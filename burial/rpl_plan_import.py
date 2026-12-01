@@ -98,6 +98,7 @@ class RplRow:
     kp: Optional[float] = None          # on the plan route (None = not placed)
     offset_m: Optional[float] = None    # distance from the plan route
     protection: str = ""                # ProtectionMethod of the segment to the next row
+    display_key: str = ""               # identity within the source revision for profile display choices
 
     @property
     def name(self) -> str:

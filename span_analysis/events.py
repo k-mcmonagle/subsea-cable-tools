@@ -34,6 +34,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ..cable_seabed.core import INFO, RangeFinding
+from ..workbench.schema import BODY_NAME_PATTERNS
 
 SRC_RPL, SRC_MODEL, SRC_COMMENT, SRC_BURIAL, SRC_MARKER = "rpl", "model", "comment", "burial", "marker"
 SOURCES = (
@@ -125,8 +126,6 @@ def _kp_text(kp: float) -> str:
 # ---------------------------------------------------------------------------
 # Sources
 # ---------------------------------------------------------------------------
-_FALLBACK_BODIES = (("repeater", r"\bREP|REPEATER|\bRPT"), ("bu", r"\bBU\b|BRANCHING"),
-                    ("joint", r"JOINT|\bUJ\b|\bJB\b|\bJT\b|SPLICE"), ("equaliser", r"EQUALI[SZ]"))
 _FALLBACK_ALTER = r"\bA\s*/\s*C\b|ALTER\s*COURSE"
 
 
@@ -149,18 +148,18 @@ def classify_event(text: str, classify: Callable) -> Tuple[str, str, bool]:
             return GROUP_ALTER, "alter_course", True
         return GROUP_OTHER, geo or "other", True
     upper = text.upper()
-    for kind, pattern in _FALLBACK_BODIES:
-        if re.search(pattern, upper):
+    for kind, pattern in BODY_NAME_PATTERNS.items():
+        if re.search(pattern, text, re.I):
             return GROUP_BODIES, kind, False
     if re.search(_FALLBACK_ALTER, upper):
         return GROUP_ALTER, "alter_course", False
-    return GROUP_OTHER, "other", True
+    return GROUP_OTHER, "other", False
 
 
-def rpl_point_event(text, kp, printed_kp, pos_no, remarks, classify, key):
-    group, kind, matched = classify_event(text, classify)
-    lines = [f"RPL event '{text}' ({TYPE_LABELS.get(kind, kind)}"
-             + ("" if matched else ", by common names: no Workbench event rule matches it") + ")",
+def rpl_point_event(text, kp, printed_kp, pos_no, remarks, classify, key, *, classification=None):
+    group, kind, matched = classification or classify_event(text, classify)
+    basis = "" if matched else (", no matching Workbench rule" if kind == "other" else ", by common name")
+    lines = [f"RPL event '{text}' ({TYPE_LABELS.get(kind, kind)}{basis})",
              f"{_kp_text(kp)} (measured)" + (f"; printed KP {float(printed_kp):.3f}" if printed_kp is not None else "")]
     if pos_no not in (None, ""):
         lines.append(f"Position {pos_no}")

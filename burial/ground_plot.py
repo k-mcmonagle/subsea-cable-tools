@@ -650,7 +650,7 @@ class GroundModelPlot(QWidget):
         self._vline.setPos(kp)
         self._vline.setVisible(True)
         probe = 0.0 if depth is None else depth
-        self._readout.setText(self._readout_text(kp, probe))
+        self._readout.setText("\n".join([self._readout_text(kp, probe), *self.guides.readout(kp)]))
         self._readout.setPos(kp, probe)
         self._readout.setVisible(True)
 

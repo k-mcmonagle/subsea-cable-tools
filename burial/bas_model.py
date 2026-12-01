@@ -246,10 +246,10 @@ def compare_polygon_rows(existing, generated):
     return additions, conflicts, unchanged
 
 
-def validate_rows(rows: Iterable[Dict], columns: Sequence[Dict] = ()
-                  ) -> List[str]:
-    """Problems: missing/inverted KPs (blocking) and overlapping ranges,
-    non-numeric values in number columns (notes)."""
+def validation_issues(rows: Iterable[Dict], columns: Sequence[Dict] = (), depth_keys=()):
+    """Blocking KP errors and advisory cell/overlap notices, kept separately."""
+    from .profile_guides import depth_band
+    errors: List[str] = []
     issues: List[str] = []
     decoded = [decode_row(r) for r in rows or []]
     number_keys = [c["key"] for c in normalise_columns(columns)
@@ -258,13 +258,15 @@ def validate_rows(rows: Iterable[Dict], columns: Sequence[Dict] = ()
     for i, row in enumerate(decoded):
         tag = f"Row {i + 1}"
         if row["start_kp"] is None or row["end_kp"] is None:
-            issues.append(f"{tag}: start and end KP are required.")
+            errors.append(f"{tag}: start and end KP are required.")
             continue
         if row["end_kp"] - row["start_kp"] <= 1e-9:
-            issues.append(f"{tag}: end KP must be greater than start KP.")
+            errors.append(f"{tag}: end KP must be greater than start KP.")
         for key in number_keys:
             text = row["values"].get(key, "")
             if text.strip() and _to_number(text) is None:
+                if key in depth_keys and depth_band(text) is not None:
+                    continue
                 issues.append(f"{tag}: '{labels.get(key, key)}' is not a number "
                               f"({text.strip()[:20]}).")
     ranged = sorted((r for r in decoded if r["start_kp"] is not None
@@ -274,7 +276,12 @@ def validate_rows(rows: Iterable[Dict], columns: Sequence[Dict] = ()
             issues.append(f"Rows overlap around KP {schema.format_kp(b['start_kp'])} "
                           f"({schema.format_kp(a['start_kp'])}–{schema.format_kp(a['end_kp'])} "
                           f"and {schema.format_kp(b['start_kp'])}–{schema.format_kp(b['end_kp'])}).")
-    return issues
+    return errors, issues
+
+
+def validate_rows(rows: Iterable[Dict], columns: Sequence[Dict] = ()) -> List[str]:
+    errors, notes = validation_issues(rows, columns)
+    return errors + notes
 
 
 def rows_at_kp(rows: Iterable[Dict], kp: float) -> List[Dict]:

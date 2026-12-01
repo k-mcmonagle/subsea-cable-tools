@@ -373,11 +373,20 @@ CATEGORY_BOTH = "both"          # review/display value; rules carry one nature
 # read paths normalise it to geographic.
 LEGACY_CATEGORY_INSTALLATION = "installation"
 
+# Common physical-component labels used by the registry and read-only profile
+# suggestions. A short code must end or lead into an identifier ("RPT05").
+BODY_NAME_PATTERNS = {
+    "bu": r"\bbranching\s*units?\b|\bbu(?=\d|\b)",
+    "repeater": r"\b(?:repeaters?|rptr|rpt|rep)(?=\d|\b)",
+    "equaliser": r"\b(?:equali[sz]ers?|eq)(?=\d|\b)",
+    "joint": r"\b(?:joints?|uj|jt|jb|splices?)(?=\d|\b)|bujb|\bujb",
+}
+
 DEFAULT_EVENT_RULES: List[Tuple[str, str, str, int]] = [
-    (r"branching\s*unit|\bbu\b", CATEGORY_BODY, "bu", 10),
-    (r"repeater|\brptr\b", CATEGORY_BODY, "repeater", 20),
-    (r"equali[sz]er|\beq\b", CATEGORY_BODY, "equaliser", 25),
-    (r"joint|\bjt\b|bujb|\bjb\d|\bujb", CATEGORY_BODY, "joint", 30),
+    (BODY_NAME_PATTERNS["bu"], CATEGORY_BODY, "bu", 10),
+    (BODY_NAME_PATTERNS["repeater"], CATEGORY_BODY, "repeater", 20),
+    (BODY_NAME_PATTERNS["equaliser"], CATEGORY_BODY, "equaliser", 25),
+    (BODY_NAME_PATTERNS["joint"], CATEGORY_BODY, "joint", 30),
     (r"\bbmh\b|beach\s*man\s*hole|beach\s*manhole", CATEGORY_BODY, "bmh", 40),
     (r"^\s*tr\b|transition", CATEGORY_BODY, "transition", 45),  # armour/cable type transitions (Tr DAS/SA)
     (r"crossing|\bxing\b", CATEGORY_GEOGRAPHIC, "crossing", 50),

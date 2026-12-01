@@ -54,7 +54,8 @@ def fit_choices(store, rpl_id: str) -> List[Tuple[str, str]]:
 
 
 def load_model(store, rpl_id: str):
-    """The RPL's model (points, legs) read from its Workbench layers."""
+    """The RPL's points and legs, with the latitude/longitude used by the fitting engine."""
+    from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsPointXY, QgsProject
     from .rpl_layer_io import RplLayerSync
 
     rpl = store.get_rpl(rpl_id)
@@ -62,6 +63,15 @@ def load_model(store, rpl_id: str):
         raise ValueError("The RPL is no longer in the Workbench.")
     points = store.open_layer(rpl.get("points_layer"))
     lines = store.open_layer(rpl.get("lines_layer"))
-    if points is None or lines is None:
+    if points is None or lines is None or not points.isValid() or not lines.isValid():
         raise ValueError("The RPL's layers could not be opened.")
-    return RplLayerSync(points, lines, rpl_id).load_model()
+    if not points.crs().isValid():
+        raise ValueError("The registered RPL positions need a valid coordinate reference system.")
+    model = RplLayerSync(points, lines, rpl_id).load_model()
+    wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+    if points.crs() != wgs84:
+        transform = QgsCoordinateTransform(points.crs(), wgs84, QgsProject.instance())
+        for row in model.points:
+            point = transform.transform(QgsPointXY(row.lon, row.lat))
+            row.lon, row.lat = point.x(), point.y()
+    return model

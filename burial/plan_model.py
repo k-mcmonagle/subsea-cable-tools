@@ -2382,8 +2382,13 @@ class PlanModel(QObject):
         return bas_model.normalise_columns(self.bas_meta().get("columns"))
 
     def profile_guides(self):
-        config = self._display_settings().get("profile_guides") if self.plan else None
-        return config if isinstance(config, dict) else {}
+        settings = self._display_settings() if self.plan else {}
+        config = settings.get("profile_guides")
+        extra = settings.get("profile_bas_display")
+        result = dict(config) if isinstance(config, dict) else {}
+        if isinstance(extra, dict):
+            result.update({k: extra[k] for k in ("surface_class", "bas_target") if k in extra})
+        return result
 
     def section_note_columns(self):
         return section_notes.names_from_settings(self._display_settings())
