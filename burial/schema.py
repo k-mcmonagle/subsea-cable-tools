@@ -45,7 +45,9 @@ from ..workbench.schema import (  # noqa: F401  (re-exported for the package)
     utc_now_iso,
 )
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
+# Ordinary plans use the last format the preceding plugin can edit in place.
+SHARED_SCHEMA_VERSION = 13
 
 # Registry table names ------------------------------------------------------
 TABLE_META = "bp_meta"
@@ -459,14 +461,8 @@ def section_ref_legend(method: str = "", sections=None) -> str:
     return ", ".join(parts) + " — numbered in travel order"
 
 
-def section_refs(sections, direction: int = 1, method: str = "") -> Dict[str, str]:
-    """Map ``section_id`` -> working reference (e.g. ``PS-03``).
-
-    Numbering is positional (per kind, in travel order), so inserting or
-    merging sections renumbers the ones after the edit; references become
-    stable once the plan stops changing. Zero-padded to two digits so they
-    sort naturally in documents up to 99 sections per kind.
-    """
+def ordered_sections(sections, direction=1):
+    """A display copy in travel order. Stored bounds always run low to high."""
     def sort_key(section) -> Tuple[float, float]:
         try:
             start = float(section.get("start_kp") or 0.0)
@@ -475,11 +471,14 @@ def section_refs(sections, direction: int = 1, method: str = "") -> Dict[str, st
             start = end = 0.0
         return (start, end)
 
-    ordered = sorted(sections, key=sort_key,
-                     reverse=int(direction or 1) < 0)
+    return sorted(sections, key=sort_key, reverse=int(direction or 1) < 0)
+
+
+def section_refs(sections, direction: int = 1, method: str = "") -> Dict[str, str]:
+    """Positional reference per kind in travel order. A section's UUID is its identity."""
     counters: Dict[str, int] = {}
     refs: Dict[str, str] = {}
-    for section in ordered:
+    for section in ordered_sections(sections, direction):
         # Burial sections are coded by their own tool (PS plough, PB PLB,
         # IN inspection); skips and II by the plan default.
         section_method = method
@@ -517,6 +516,7 @@ SECTION_FIELDS: List[FieldSpec] = [
     ("target_burial_m", "float"),
     ("skip_handling", "str"),        # "" (TBC) | recover_to_deck | midwater_transit
     ("notes", "str"),
+    ("user_notes_json", "str"),      # optional named Plan Builder note columns
 ]
 
 # Burial Tools registry -----------------------------------------------------

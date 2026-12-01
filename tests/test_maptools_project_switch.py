@@ -331,8 +331,15 @@ class _AcceptedConfig:
     layer = None
 
     def __init__(self, *_args, **_kwargs):
+        from unittest.mock import Mock
         self.start_kp = 0.0
         self.show_hover_depth = True
+        self.stations = Mock()
+        self.stations.isChecked.return_value = False
+        self.station_interval = Mock()
+        self.station_interval.value.return_value = 0.0
+        self.station_leaders = Mock()
+        self.station_leaders.isChecked.return_value = True
 
     def get_settings(self):
         return (self.layer, "km", False, False, False, [], False, False, False, "DD", "LABELLED")

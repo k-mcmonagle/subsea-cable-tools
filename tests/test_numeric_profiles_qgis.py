@@ -235,7 +235,7 @@ class NumericQgisTests(unittest.TestCase):
         self.store.delete_ground_dataset("d1")
         self.assertEqual([d["dataset_id"] for d in self.store.list_ground_datasets()], ["d2"])
         self.assertEqual(self.store.list_numeric_profiles("d1"), [])
-        self.assertEqual(int(self.store.read_meta()["schema_version"]), schema.SCHEMA_VERSION)
+        self.assertEqual(int(self.store.read_meta()["schema_version"]), schema.SHARED_SCHEMA_VERSION)
 
     def test_upgrade_groups_earlier_imports_into_removable_datasets(self):
         path = str(Path(self.temp.name) / "legacy.gpkg")
@@ -257,7 +257,7 @@ class NumericQgisTests(unittest.TestCase):
                          ["qc (MPa) — earlier import", "su (kPa) — earlier import"])
         su = next(d for d in datasets if d["variable"] == "su")
         self.assertEqual([p["source_id"] for p in legacy.list_numeric_profiles(su["dataset_id"])], ["A"])
-        self.assertEqual(legacy.read_meta()["schema_version"], str(schema.SCHEMA_VERSION))
+        self.assertEqual(legacy.read_meta()["schema_version"], str(schema.SHARED_SCHEMA_VERSION))
         legacy.close()
 
     def test_kp_ranges_are_read_live_from_the_layer(self):

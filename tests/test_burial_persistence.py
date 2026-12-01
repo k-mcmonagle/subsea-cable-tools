@@ -181,7 +181,7 @@ def test_schema_v10_adds_analysis_table() -> bool:
     reopened = BurialStore(store.gpkg_path)
     reopened.migrate()
     ok = reopened.read_meta().get("schema_version") == \
-        str(burial_schema.SCHEMA_VERSION)
+        str(burial_schema.SHARED_SCHEMA_VERSION)
     ok = ok and reopened.get_analysis("nope") is None
     reopened.save_analysis({"plan_id": "p", "run_utc": "x",
                             "context_json": "{}"})

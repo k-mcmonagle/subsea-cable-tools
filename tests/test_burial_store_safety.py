@@ -119,7 +119,7 @@ def test_new_registry_meta_written_through_sql() -> bool:
     store = _store()
     meta = store.read_meta()
     ok = store._sql_mode is True
-    ok = ok and meta.get("schema_version") == str(schema.SCHEMA_VERSION)
+    ok = ok and meta.get("schema_version") == str(schema.SHARED_SCHEMA_VERSION)
     store.write_meta("probe_key", "1")
     store.write_meta("probe_key", "2")
     rows = [r for r in store.read_table(schema.TABLE_META)

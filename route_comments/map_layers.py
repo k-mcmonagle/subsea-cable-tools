@@ -69,6 +69,7 @@ from .store import ATTACHMENTS_SUFFIX, attachments_dir_for, is_register
 
 LAYER_PROP = "subsea_cable_tools/route_comments"          # "points" | "ranges"
 LABELS_PROP = "subsea_cable_tools/route_comments_labels"   # LabelSettings JSON
+_INTEGER_SCALE_KEY = "integer_scale_bounds"
 GROUP_NAME = "Route comments"
 PROJECT_SCOPE = "SubseaCableTools"
 PROJECT_KEY_REGISTER = "route_comments_register"
@@ -269,19 +270,42 @@ def upgrade_labels(layer: Optional[QgsVectorLayer]) -> bool:
         return False
     labeling = current.clone()      # owns the rules and settings changed below
     changed = False
+    try:
+        saved = json.loads(str(layer.customProperty(LABELS_PROP, "") or "{}"))
+    except (TypeError, ValueError):
+        saved = {}
+    old_scales = isinstance(saved, dict) and bool(saved) and not saved.get(_INTEGER_SCALE_KEY)
+    repaired_scales = False
     if isinstance(labeling, QgsRuleBasedLabeling):
         settings = label_settings_of(layer)
-        exact = {int(settings.number_scale), int(settings.summary_scale), int(settings.detail_scale)}
+        bounds = _tier_scales(settings)
+        tiers = labeling.rootRule().children()
+        # Some QGIS versions read scale denominators as integers. A saved
+        # fractional bound then comes back as zero (unbounded) on both
+        # sides of a shared tier boundary. Only repair the generated tiers.
+        generated = {r.description(): r for r in tiers}
+        repair_lost = set()
+        if old_scales and len(tiers) == len(bounds) and generated.keys() == bounds.keys():
+            for name, (outer, _inner) in bounds.items():
+                for peer, (_outer, peer_inner) in bounds.items():
+                    if outer == peer_inner and generated[name].minimumScale() == 0 and generated[peer].maximumScale() == 0:
+                        repair_lost.update((name, peer))
         pending = list(labeling.rootRule().children())
         while pending:
             rule = pending.pop()
             pending.extend(rule.children())
-            if rule.description() in ("Number", "Short", "Details") and \
-                    str(layer.customProperty(LABELS_PROP, "") or ""):
-                for get, put in ((rule.minimumScale, rule.setMinimumScale), (rule.maximumScale, rule.setMaximumScale)):
-                    if get() and float(get()).is_integer() and int(get()) in exact:
-                        put(_inclusive(int(get())))
+            name = rule.description()
+            if old_scales and name in bounds and rule in tiers:
+                outer, inner = bounds[name]
+                for raw, get, put in ((outer, rule.minimumScale, rule.setMinimumScale),
+                                      (inner, rule.maximumScale, rule.setMaximumScale)):
+                    value = get()
+                    if raw and value != _inclusive(raw) and (
+                        value in (raw, raw * 1.001) or (value == 0 and name in repair_lost)
+                    ):
+                        put(_inclusive(raw))
                         changed = True
+                        repaired_scales = True
             pal = rule.settings()
             if pal is not None and pal.isExpression and upgraded_expression(pal.fieldName) != pal.fieldName:
                 copy = QgsPalLayerSettings(pal)
@@ -297,6 +321,8 @@ def upgrade_labels(layer: Optional[QgsVectorLayer]) -> bool:
             changed = True
     if changed:
         layer.setLabeling(labeling)
+        if repaired_scales:
+            layer.setCustomProperty(LABELS_PROP, json.dumps(dict(saved, integer_scale_bounds=True), sort_keys=True))
         layer.triggerRepaint()
     return changed
 
@@ -328,6 +354,8 @@ class LabelSettings:
             data = json.loads(text or "{}")
         except (TypeError, ValueError):
             data = {}
+        if not isinstance(data, dict):
+            return cls()
         known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
         if data and "summary" not in data:
             known["summary"] = False   # labels set before the middle step keep their two steps
@@ -491,7 +519,19 @@ def _pal(expression: str, settings: LabelSettings, line: bool, bold: bool = True
 def _inclusive(scale: int) -> float:
     """A step's scale limit with a little room, so the step shows at that very
     scale: a map set to 1:50,000 computes its scale as 50,000.000…1."""
-    return float(scale) * 1.001
+    return scale + max(1, (scale + 500) // 1000)
+
+
+def _tier_scales(settings):
+    detail = max(1, int(settings.detail_scale))
+    bounds = {"Details": (detail, 0)}
+    inner = detail
+    if settings.summary and int(settings.summary_scale) > inner:
+        bounds["Short"] = (int(settings.summary_scale), inner)
+        inner = int(settings.summary_scale)
+    if settings.numbers and int(settings.number_scale) > inner:
+        bounds["Number"] = (int(settings.number_scale), inner)
+    return bounds
 
 
 def build_labeling(settings: LabelSettings, line: bool) -> QgsRuleBasedLabeling:
@@ -500,23 +540,12 @@ def build_labeling(settings: LabelSettings, line: bool) -> QgsRuleBasedLabeling:
     a step whose range is empty is left out). Each step includes its own
     scale (the details "from 1:50,000" show at 1:50,000)."""
     root = QgsRuleBasedLabeling.Rule(None)
-    detail = max(1, int(settings.detail_scale))
-    rules = []
-    inner = detail
-    if settings.summary and int(settings.summary_scale) > detail:
-        rules.append(QgsRuleBasedLabeling.Rule(_pal(settings.summary_expression(), settings, line, bold=False),
-                                               _inclusive(detail), _inclusive(int(settings.summary_scale)), "",
-                                               "Short"))
-        inner = int(settings.summary_scale)
-    if settings.numbers and int(settings.number_scale) > inner:
-        rules.insert(0, QgsRuleBasedLabeling.Rule(_pal(LABEL_PARTS[0][2], settings, line), _inclusive(inner),
-                                                  _inclusive(int(settings.number_scale)), "", "Number"))
     images = settings.images and Qgis.QGIS_VERSION_INT >= 34000
-    expression = settings.label_expression() if images else settings.detail_expression()
-    rules.append(QgsRuleBasedLabeling.Rule(_pal(expression, settings, line, bold=False,
-                                                html=images), 0, _inclusive(detail), "", "Details"))
-    for rule in rules:
-        root.appendChild(rule)
+    expressions = {"Number": LABEL_PARTS[0][2], "Short": settings.summary_expression(),
+                   "Details": settings.label_expression() if images else settings.detail_expression()}
+    for name, (outer, inner) in reversed(list(_tier_scales(settings).items())):
+        pal = _pal(expressions[name], settings, line, bold=name == "Number", html=name == "Details" and images)
+        root.appendChild(QgsRuleBasedLabeling.Rule(pal, _inclusive(inner) if inner else 0, _inclusive(outer), "", name))
     return QgsRuleBasedLabeling(root)
 
 
@@ -524,7 +553,10 @@ def apply_labels(layers: Sequence[QgsVectorLayer], settings: LabelSettings, on: 
     for layer in layers:
         layer.setLabeling(build_labeling(settings, layer.customProperty(LAYER_PROP) == "ranges"))
         layer.setLabelsEnabled(bool(on))
-        layer.setCustomProperty(LABELS_PROP, settings.to_json())
+        # An older plugin rewriting these settings drops unknown keys. That
+        # lets the next open repair its scale rules again, without treating
+        # later manual changes in Layer Properties as plugin-generated.
+        layer.setCustomProperty(LABELS_PROP, json.dumps(dict(asdict(settings), integer_scale_bounds=True), sort_keys=True))
         layer.triggerRepaint()
 
 

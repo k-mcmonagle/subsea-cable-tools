@@ -699,6 +699,11 @@ def append_note(existing: str, addition: str) -> str:
     return existing + _NOTE_SEP + addition
 
 
+def export_note(text):
+    """Plain ASCII separator for generated move ranges, including older plans."""
+    return re.sub(r"(\[[^\[\]]+? moved KP -?\d+(?:\.\d+)?)→(?=-?\d)", r"\1 to ", text)
+
+
 def audit_note(text: str, reason: str = "") -> str:
     """One bracketed audit entry, e.g. ``[skip KP 2.000-3.000 removed: r]``."""
     reason = _clean_reason(reason)
@@ -721,7 +726,7 @@ def upsert_move_note(existing: str, label: str, old_kp, new_kp,
     # Any label: a section's tool (and so its label) may change between
     # moves, and the chain must still coalesce into one note.
     pattern = re.compile(
-        r"\[[^\[\]]+? moved KP (\d+(?:\.\d+)?)→"
+        r"\[[^\[\]]+? moved KP (-?\d+(?:\.\d+)?)(?:→| to )"
         + re.escape(old_text) + r"(?::[^\]]*)?\]")
     match = pattern.search(existing)
     if match:

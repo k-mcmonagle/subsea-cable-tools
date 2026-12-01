@@ -787,7 +787,7 @@ class ReportingTab(QWidget):
                                                          if k.startswith("tension:")]))
         header, rows = A.listing_rows(result, step, channels=channels)
         try:
-            with open(path, "w", newline="", encoding="utf-8") as handle:
+            with open(path, "w", newline="", encoding="utf-8-sig") as handle:
                 out = csv.writer(handle)
                 out.writerow(header)
                 out.writerows(rows)

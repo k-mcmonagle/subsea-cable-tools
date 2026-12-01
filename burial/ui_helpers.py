@@ -270,6 +270,9 @@ def preserve_table_view(table, id_column: int = 0):
         current_flags = flags_enum.NoUpdate
         blocked = model.blockSignals(True)
         try:
+            # Row indices may now identify different sections after a sort,
+            # split or refresh. Rebuild the selection from stable IDs alone.
+            model.clear()
             for row in range(table.rowCount()):
                 item = table.item(row, id_column)
                 if item is None:

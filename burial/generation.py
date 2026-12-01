@@ -27,7 +27,7 @@ from ..plugin_log import log_warning
 from ..workbench import rules_engine as eng
 from ..workbench.rules_engine import Interval, Rule, RuleHit
 from . import events as ev
-from . import schema
+from . import schema, section_notes
 
 BOUNDARY_REFINE_TOL_M = 0.1
 
@@ -809,7 +809,7 @@ def build_sections(merged_events: List[Dict], params: GenParams,
             continue
         prev_by_range[key] = section
 
-    carry_cols = ("state", "conclusion", "confidence", "notes",
+    carry_cols = ("state", "conclusion", "confidence", "notes", "user_notes_json",
                   "method", "tool_id", "tool_config_id",
                   "grade_in_m", "grade_out_m",
                   "target_burial_m", "skip_handling")
@@ -993,20 +993,29 @@ def _carry_by_overlap(fresh: List[Dict], leftovers: List[Dict],
     """
     tol = 1e-6
 
-    def overlaps(row: Dict, prev: Dict) -> bool:
-        try:
-            lo = max(float(row["start_kp"]), float(prev.get("start_kp")))
-            hi = min(float(row["end_kp"]), float(prev.get("end_kp")))
-        except (TypeError, ValueError, KeyError):
-            return False
-        return hi - lo > tol
-
     matches = []  # (row, prev) with exactly one same-kind overlapping prev
     prev_use_count: Dict[str, int] = {}
+    # Sections partition the route. Binary search keeps a local edit on a
+    # large plan proportional to the number of affected neighbours.
+    ordered = sorted((p for p in leftovers if p.get("start_kp") is not None
+                      and p.get("end_kp") is not None), key=lambda p: float(p["start_kp"]))
+    starts = [float(p["start_kp"]) for p in ordered]
+    ends = [float(p["end_kp"]) for p in ordered]
     for row in fresh:
-        candidates = [p for p in leftovers
-                      if (p.get("kind") or "") == row["kind"]
-                      and overlaps(row, p)]
+        lo, hi = row["start_kp"], row["end_kp"]
+        overlaps = ordered[bisect.bisect_right(ends, lo + tol):bisect.bisect_left(starts, hi - tol)]
+        candidates = [p for p in overlaps if p.get("kind") == row["kind"]]
+        if len(candidates) > 1 and row.get("start_event_id"):
+            # Moving a shared tool transition retains the two event pairs.
+            # A midpoint can cross into the neighbouring tool's former range.
+            paired = [p for p in candidates if p.get("start_event_id") == row["start_event_id"]
+                      and p.get("end_event_id") == row.get("end_event_id")]
+            if paired:
+                candidates = paired
+        candidate_ids = {id(p) for p in candidates}
+        parents = [p for p in overlaps if id(p) in candidate_ids or
+                   (float(p["start_kp"]) >= lo - tol and float(p["end_kp"]) <= hi + tol)]
+        section_notes.merge_notes(row, parents)
         if len(candidates) == 1:
             prev = candidates[0]
             matches.append((row, prev))
@@ -1017,7 +1026,7 @@ def _carry_by_overlap(fresh: List[Dict], leftovers: List[Dict],
         if pid and prev_use_count.get(pid) == 1:
             row["section_id"] = pid
         for col in carry_cols:
-            if prev.get(col) not in (None, ""):
+            if col not in ("notes", "user_notes_json") and prev.get(col) not in (None, ""):
                 row[col] = prev.get(col)
 
 

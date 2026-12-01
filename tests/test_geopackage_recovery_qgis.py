@@ -20,7 +20,19 @@ REQUIRES_QGIS = True
 
 class GeoPackageRecoveryTests(unittest.TestCase):
     def test_failed_backup_prevents_schema_creation_in_all_stores(self):
-        for cls in (BurialStore, PlannerStore, WorkbenchStore):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "old.gpkg"
+            conn = sqlite3.connect(str(path))
+            with conn:
+                conn.execute("CREATE TABLE bp_meta (key TEXT, value TEXT)")
+                conn.execute("INSERT INTO bp_meta VALUES ('schema_version', '1')")
+            conn.close()
+            original = path.read_bytes()
+            with patch.object(BurialStore, "backup_before", side_effect=OSError("backup failed")):
+                with self.assertRaisesRegex(OSError, "backup failed"):
+                    BurialStore(str(path)).migrate()
+            self.assertEqual(path.read_bytes(), original)
+        for cls in (PlannerStore, WorkbenchStore):
             with self.subTest(store=cls.__name__):
                 store = cls("unused.gpkg")
                 with patch.object(store, "exists", return_value=True), \

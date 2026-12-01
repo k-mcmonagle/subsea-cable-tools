@@ -30,22 +30,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Burial Planner — Ground Model horizons (beta - check outputs):** import interpreted horizons from 2D DXF sections, calibrate their KP and depth references, and show, rename, recolour or edit their vertices over the ground plot. Horizons are saved with the plan without changing soil classes or burial calculations; check the import preview and reference warnings before use.
 
-### Improved
+- **Burial Planner — section notes and history:** add named note columns, follow splits, merges and removals by KP range, and inspect earlier values in the change log. New and existing schema 13 plans remain shareable with earlier editors, and named columns or per-tool slope limits offer a separate, checked schema 14 working copy.
+- **Burial Planner — profile guides (beta — check outputs):** display BAS burial and cover predictions as steps or bands, preview BAS edits, and optionally show predictions and target against bathymetry. Slope plots can show manual limits or the assigned tool configuration’s pitch and cross-tilt limits.
+
+### Changed
 
 - **Burial Planner profiles** can show bathymetry, depth below seabed or both, with an optional event and section lane and a draggable full-route KP navigator. Tables and plots scroll independently. Fold or expand the profiles to work on either pane, then restore the previous split. Plough sections now read **Plough** or **Skip** and keep their existing references and status.
 - **Burial Planner** now previews how saved KPs will change for Workbench revisions and project lines, and rollback restores the previous route reference. Existing risk scans and installation paths may need one rerun to verify their route geometry.
 - **Burial Planner BAS** drafts sections from soil polygons over the displayed KP extent, skips matching intervals on repeat runs and lets users review changes alongside existing classifications and notes.
 - **Burial Planner Risk Profile** supports zero-distance checks for on-route points, crossings and overlaps. Review line overlaps previously recorded as individual vertices when rerunning those checks.
 - **Burial Planner hazard register** adds search, column filters, numeric sorting and configurable scored risk levels. Coverage uses each hazard’s recorded KP range, so a point contributes zero length.
-- **KP Mouse Tool** can display temporary, zoom-aware KP markers and leaders and shows the active RPL in its status bar.
+- **Burial Planner — Plan Builder:** events and sections follow installation order by default. Sections also offer increasing and decreasing KP views and both tables have movable columns.
+- **Burial Planner — older plan files:** opening a pre-schema-13 plan offers a checked working copy so colleagues can continue using the original in their existing plugin.
+- **KP Mouse Tool** can display temporary, zoom-aware KP markers and leaders and shows the active RPL in its status bar. Right-click copies the clicked cursor position, the nearest route KP position, or both, with four decimal places for decimal minutes.
 - **Route Comments** scopes recent registers to the current workspace, updates map highlights with layer visibility, and can merge two sets into a new set with their comments and attachments.
 
 - **Route Comments — KP editing:** KP values use 3 decimal places (1 m), and table KPs can be edited with route validation and an old/new confirmation; derived nearest KPs open coordinate editing instead. New-comment forms, position dialogs and table KP edits preview unsaved points and ranges in blue on the map, with **Zoom to preview** in the dialogs; untouched position precision, existing registers and saved table layouts are preserved.
 
-- **Route Comments:** edit an existing comment's KP, KP range or map coordinates through **Details ▸ Edit position…** or the table's right-click menu. Saving updates its map geometry and labels automatically; map locations also recalculate their nearest KP and distance off route. Edits keep the saved KP basis, untouched coordinate precision, IDs, replies and images, with no register schema changes or new dependencies. Changed or unavailable routes and concurrent comment edits are checked before saving.
+- **Route Comments:** edit a comment’s position in **Details** or from its table row, and select and copy its saved WGS84 coordinates, including both ends of a range. Edits check the saved route and concurrent changes and update the map geometry and nearest KP.
 
 ### Fixed
 
+- **Burial Planner — shared edits:** the planner checks for intervening changes before saving section edits, generation results and tool configurations, and keeps tool dialog entries available if a save is cancelled.
+- **Burial Planner — CSV export:** planner CSV files identify their UTF-8 encoding for spreadsheet readers and use plain “to” for generated KP moves and target-depth ranges in the sections export.
+- **Route Comments — duplicate labels:** reopening a project repairs affected plugin-generated label rules, including when an earlier plugin reapplied the style after a previous repair.
+- **Burial Planner and Route Comments:** both docks open on QGIS 3.22 installations using Python 3.8 and Qt 5.12.
 - **Burial Planner** protects unapplied edits when switching plans or changing the KP basis. HTML plan report figures use saved data at the stated extent and identify the depth reference.
 - **Route Comments — images on the map:** images in map labels are now found beside the register the layer reads, so they keep showing when a project is opened from another folder or by another user (for example a synced folder under each user's own name) and before the dock is opened; labels made earlier are updated when the dock opens, keeping other label changes. Details and images now show at their own scale (a map set to 1:50,000), and an import that puts images on the map now offers to update labels that cannot show them and to zoom in.
 - **Route Comments — route references:** comments no longer show *Route unavailable* when the project and its route file are opened from another user's or computer's folder.

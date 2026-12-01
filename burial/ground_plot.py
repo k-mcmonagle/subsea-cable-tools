@@ -30,6 +30,7 @@ from qgis.PyQt.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from . import ground_model, horizons, schema
 from .annotation_overlay import AnnotationOverlay
+from .profile_guides_ui import DepthGuides
 
 _PEN_STYLE = getattr(Qt, "PenStyle", Qt)
 _MOUSE_LEFT = getattr(Qt, "MouseButton", Qt).LeftButton
@@ -242,6 +243,7 @@ class GroundModelPlot(QWidget):
         self._target_label.setVisible(False)
         item.addItem(self._target_label, ignoreBounds=True)
         self._target_runs: List = []
+        self.guides = DepthGuides(item)
         item.vb.sigXRangeChanged.connect(self._position_target_label)
 
         self._vline = pg.InfiniteLine(
@@ -282,6 +284,7 @@ class GroundModelPlot(QWidget):
         self.annotations.noticeChanged.connect(self._set_annotation_notice)
         layout.addWidget(self.annotation_notice)
         layout.addWidget(self.horizon_legend)
+        layout.addWidget(self.guides.legend)
         layout.addWidget(self.plot, 1)
 
         self.plot.scene().sigMouseMoved.connect(self._mouse_moved)
@@ -504,6 +507,7 @@ class GroundModelPlot(QWidget):
         self._unit_item.set_selected(unit_id)
 
     def clear(self) -> None:
+        self.guides.set_runs({})
         self.set_scope(0, 0)
         self.set_target_runs([])
         self.set_numeric(None)
@@ -523,7 +527,7 @@ class GroundModelPlot(QWidget):
             self.plot.getPlotItem().vb.setYRange(lo, hi, padding=0)
             return
         cpt_depth = self._cpt_item.depth_extent if self._cpt_item.isVisible() else 0.0
-        deepest = max(self._unit_item.depth_extent, self._target_m or 0.0, cpt_depth,
+        deepest = max(self._unit_item.depth_extent, self._target_m or 0.0, self.guides.maximum, cpt_depth,
                       self._horizon_extent[1], annotation_hi)
         span = max(deepest + _OPEN_EXTRA_M, _MIN_DEPTH_SPAN_M)
         self.plot.getPlotItem().vb.setYRange(min(self._horizon_extent[0], annotation_lo), span, padding=0.04)

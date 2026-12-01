@@ -35,7 +35,7 @@ from ..workbench.depth_service import DepthService, DepthSourceConfig
 from ..workbench import rules_engine as eng
 from ..workbench.rules_engine import Interval
 from . import (analysis_state, change_log, events as ev, generation,
-               io_csv, map_layers, path_data, path_layers, risk, schema,
+               io_csv, map_layers, path_data, path_layers, risk, schema, section_notes,
                target_depth, tools)
 from .analysis_task import build_route_frame
 from .profile_data import PlanProfile
@@ -545,6 +545,18 @@ class PlanModel(QObject):
         if expected is not None and self.kp_edit_basis(self.store.get_plan(self.plan_id) or {}) != expected:
             raise _DraftChanged("The saved route or KP basis changed after these edits began. "
                                 "Copy any edits you need, reload the plan and review its current KPs.")
+
+    def _current_header(self, expected, *, allow_text_edits=False):
+        """Reject an edit based on another plan state while holding the writer lock."""
+        saved = self.store.get_plan(self.plan_id)
+        if saved is None:
+            raise _DraftChanged("This plan was removed. Reload the plan list before editing.")
+        ignored = {"modified_utc"}
+        if allow_text_edits:
+            ignored.update(("description", "notes"))
+        if any(saved.get(field) != expected.get(field) for field, _ in schema.PLAN_FIELDS if field not in ignored):
+            raise _DraftChanged("The saved plan settings changed. Reload the plan and review the settings.")
+        return saved
 
     def _set_kp_datum(self, plan_row: Dict, start_kp: float,
                       mode: Optional[Tuple[str, str]] = None) -> Dict:
@@ -1617,7 +1629,7 @@ class PlanModel(QObject):
         ids = self.save_tools([row])
         return ids[0] if ids else ""
 
-    def save_tools(self, rows: List[Dict]) -> List[str]:
+    def save_tools(self, rows: List[Dict], expected=None) -> List[str]:
         """Bulk create/update: one table write, one signal, one layer refresh
         (a registry JSON import would otherwise rewrite per tool)."""
         if not rows:
@@ -1628,8 +1640,13 @@ class PlanModel(QObject):
             self.storeError.emit(
                 f"Could not create the Burial Planner GeoPackage:\n{exc}")
             return []
-        ok, tool_ids = self._store_write("save the burial tools",
-                                         self.store.save_tools, rows)
+        def save():
+            for tool_id, original in (expected or {}).items():
+                if self.store.get_tool(tool_id) != original:
+                    raise _DraftChanged("The saved tool configuration changed. Reload the tools before saving.")
+            return self.store.save_tools(rows)
+
+        ok, tool_ids = self._store_transaction("save the burial tools", save)
         if not ok:
             return []
         self._after_tools_changed()
@@ -1865,24 +1882,29 @@ class PlanModel(QObject):
         self.load_plan(plan_id)
         return plan_id
 
-    def update_plan(self, updates: Dict, reason: str = "", expected_basis=None) -> bool:
+    def update_plan(self, updates: Dict, reason: str = "", expected_basis=None, expected_header=None) -> bool:
         if not self.plan:
             return False
         before = dict(self.plan)
-        self.plan.update(updates)
 
-        def write() -> None:
+        def write():
             self._check_edit_basis(expected_basis)
-            self.store.save_plan(self.plan)
+            saved = self._current_header(expected_header or before, allow_text_edits=expected_header is None)
+            if any(saved.get(k) != before.get(k) and saved.get(k) != value for k, value in updates.items()):
+                raise _DraftChanged("Another editor changed these plan settings. Reload the plan before saving.")
+            updated = dict(saved, **updates)
+            self.store.save_plan(updated)
+            updated = self.store.get_plan(self.plan_id)
             self.store.append_change(
                 self.plan_id, change_log.ACTION_EDIT_PLAN, self.plan_id,
-                before={schema.TABLE_PLAN: [before]},
-                after={schema.TABLE_PLAN: [dict(self.plan)]}, reason=reason)
+                before={schema.TABLE_PLAN: [saved]},
+                after={schema.TABLE_PLAN: [updated]}, reason=reason)
+            return updated
 
-        ok, _ = self._store_transaction("save the plan", write)
+        ok, updated = self._store_transaction("save the plan", write)
         if not ok:
-            self.plan = before
             return False
+        self.plan = updated
         self.logChanged.emit()
         changed_keys = {key for key in updates if before.get(key) != self.plan.get(key)}
         if (before.get("name"), before.get("rev_label")) != (
@@ -1911,7 +1933,7 @@ class PlanModel(QObject):
         return True
 
     def update_gen_params(self, updates: Dict, reason: str = "",
-                          stale: bool = True) -> bool:
+                          stale: bool = True, expected_header=None) -> bool:
         """Patch selected workflow parameters without overwriting other tabs.
 
         Bathymetry preparation, exclusion analysis and candidate generation
@@ -1931,9 +1953,8 @@ class PlanModel(QObject):
         if all(key in stored and stored[key] == value for key, value in updates.items()):
             return True
         stored.update(updates)
-        saved = self.update_plan(
-            {"params_json": json.dumps(stored)}, reason=reason)
-        return saved
+        checks = {"expected_header": expected_header} if expected_header is not None else {}
+        return self.update_plan({"params_json": json.dumps(stored)}, reason=reason, **checks)
 
     # -- inputs / rules ------------------------------------------------------
     def save_input(self, row: Dict) -> bool:
@@ -2352,17 +2373,20 @@ class PlanModel(QObject):
 
     def bas_meta(self) -> Dict:
         """Column list + provenance stored in ``params_json["bas"]``."""
-        try:
-            stored = json.loads(self.plan.get("params_json") or "{}")
-        except (TypeError, ValueError):
-            return {}
-        meta = stored.get("bas") if isinstance(stored, dict) else None
+        meta = self._display_settings().get("bas")
         return dict(meta) if isinstance(meta, dict) else {}
 
     def bas_columns(self) -> List[Dict]:
         from . import bas_model
 
         return bas_model.normalise_columns(self.bas_meta().get("columns"))
+
+    def profile_guides(self):
+        config = self._display_settings().get("profile_guides") if self.plan else None
+        return config if isinstance(config, dict) else {}
+
+    def section_note_columns(self):
+        return section_notes.names_from_settings(self._display_settings())
 
     def save_bas(self, rows: List[Dict], columns: Optional[List[Dict]] = None,
                  action: str = change_log.ACTION_EDIT_BAS, reason: str = "",
@@ -2701,6 +2725,9 @@ class PlanModel(QObject):
             for section in new_sections:
                 updates = patches.get(str(section.get("section_id") or ""))
                 if updates:
+                    if "notes" in updates:
+                        updates = dict(updates, notes=section_notes.replace_manual(
+                            section.get("notes") or "", updates["notes"] or ""))
                     section.update(self._normalised_section_updates(updates))
 
         if dismiss_intervals:
@@ -2738,18 +2765,22 @@ class PlanModel(QObject):
                 gen_after = dict(gen_before)
                 gen_after["summary_json"] = json.dumps(summary)
 
-        def write() -> None:
+        def write():
+            self._current_header(plan_before or self.plan, allow_text_edits=not dismiss_intervals)
+            if (self.store.list_events(self.plan_id) != before[schema.TABLE_EVENT]
+                    or self.store.list_sections(self.plan_id) != before[schema.TABLE_SECTION]):
+                raise _DraftChanged("The saved events or sections changed. Reload this plan before editing its boundaries.")
             if dismiss_intervals:
                 self.store.save_plan(self.plan)
                 if gen_after:
                     self.store.save_generation(gen_after)
             self.store.save_events(self.plan_id, new_events)
             self.store.save_sections(self.plan_id, new_sections)
-            self.events = self.store.list_events(self.plan_id)
-            self.sections = self.store.list_sections(self.plan_id)
+            saved_events = self.store.list_events(self.plan_id)
+            saved_sections = self.store.list_sections(self.plan_id)
             after = {
-                schema.TABLE_EVENT: [dict(e) for e in self.events],
-                schema.TABLE_SECTION: [dict(s) for s in self.sections],
+                schema.TABLE_EVENT: saved_events,
+                schema.TABLE_SECTION: saved_sections,
             }
             if dismiss_intervals:
                 after[schema.TABLE_PLAN] = [dict(self.plan)]
@@ -2758,8 +2789,9 @@ class PlanModel(QObject):
             self.store.append_change(
                 self.plan_id, action, target_id, before=before,
                 after=after, reason=reason)
+            return saved_events, saved_sections
 
-        ok, _ = self._store_transaction("save the events and sections", write)
+        ok, saved = self._store_transaction("save the events and sections", write)
         if not ok:
             if dismiss_intervals:
                 # Roll the in-memory curation back with the failed write.
@@ -2768,6 +2800,7 @@ class PlanModel(QObject):
                 if plan_before is not None:
                     self.plan = plan_before
             return False
+        self.events, self.sections = saved
         self.refresh_layers(parts=("sections", "events"))
         self.eventsChanged.emit()
         self.sectionsChanged.emit()
@@ -2873,34 +2906,7 @@ class PlanModel(QObject):
                            existing, label, old_kp, new_kp, note_reason))]
         return self._write_events_and_sections(change_log.ACTION_MOVE_EVENT,
                                                event_id, moved, reason,
-                                               note_specs,
-                                               section_patch=self._tool_patch_by_position())
-
-    def _tool_patch_by_position(self) -> Callable[[List[Dict]], Dict[str, Dict]]:
-        """Keep each burial section's tool across a boundary move.
-
-        Moving a tool transition resizes two sections that each overlap
-        both old ones, where overlap carry-over gives up; the tool of the
-        old burial section containing each new section's midpoint wins.
-        """
-        old = [(float(s.get("start_kp") or 0.0), float(s.get("end_kp") or 0.0),
-                {"tool_id": s.get("tool_id") or "",
-                 "tool_config_id": s.get("tool_config_id") or "",
-                 "method": s.get("method") or ""})
-               for s in self.sections if s.get("kind") == schema.SECTION_BURIAL]
-
-        def patch(sections):
-            out = {}
-            for section in sections:
-                if section.get("kind") != schema.SECTION_BURIAL:
-                    continue
-                mid = (float(section.get("start_kp") or 0.0)
-                       + float(section.get("end_kp") or 0.0)) / 2.0
-                hit = next((fields for lo, hi, fields in old if lo <= mid <= hi), None)
-                if hit is not None and (section.get("tool_id") or "") != hit["tool_id"]:
-                    out[str(section.get("section_id") or "")] = dict(hit)
-            return out
-        return patch
+                                               note_specs)
 
     def delete_event(self, event_id: str, reason: str = "") -> bool:
         return self.delete_events([event_id], reason)
@@ -2951,7 +2957,7 @@ class PlanModel(QObject):
         for event in self.events:
             copy = dict(event)
             if copy.get("event_id") == event_id:
-                copy["notes"] = notes
+                copy["notes"] = section_notes.replace_manual(event.get("notes") or "", notes or "")
             updated.append(copy)
         return self._write_events_and_sections(
             change_log.ACTION_EDIT_EVENT, event_id, updated, "notes edit")
@@ -3035,31 +3041,31 @@ class PlanModel(QObject):
 
     def update_section(self, section_id: str, updates: Dict,
                        action: str = change_log.ACTION_SET_CONCLUSION) -> bool:
-        before_rows = [dict(s) for s in self.sections
-                       if s.get("section_id") == section_id]
-        if not before_rows:
+        original = next((s for s in self.sections if s.get("section_id") == section_id), None)
+        if original is None:
             return False
         updates = self._normalised_section_updates(updates)
-        updated = []
-        for section in self.sections:
-            copy = dict(section)
-            if copy.get("section_id") == section_id:
-                copy.update(updates)
-            updated.append(copy)
+        if "notes" in updates:
+            updates = dict(updates, notes=section_notes.replace_manual(original.get("notes") or "", updates["notes"] or ""))
 
-        def write() -> None:
-            self.store.save_sections(self.plan_id, updated)
-            self.sections = self.store.list_sections(self.plan_id)
+        def write():
+            self._current_header(self.plan, allow_text_edits=True)
+            current = next((s for s in self.store.list_sections(self.plan_id)
+                            if s["section_id"] == section_id), None)
+            if current != original:
+                raise _DraftChanged("The saved section changed. Reload this plan before editing the section.")
+            updated = dict(current, **updates)
+            self.store.upsert_rows(schema.TABLE_SECTION, [updated])
             self.store.append_change(
                 self.plan_id, action, section_id,
-                before={schema.TABLE_SECTION: before_rows},
-                after={schema.TABLE_SECTION: [
-                    dict(s) for s in self.sections
-                    if s.get("section_id") == section_id]})
+                before={schema.TABLE_SECTION: [current]},
+                after={schema.TABLE_SECTION: [updated]})
+            return self.store.list_sections(self.plan_id)
 
-        ok, _ = self._store_transaction("save the section", write)
+        ok, saved = self._store_transaction("save the section", write)
         if not ok:
             return False
+        self.sections = saved
         self.refresh_layers(parts=("sections",))
         self.sectionsChanged.emit()
         self.logChanged.emit()
@@ -3136,9 +3142,11 @@ class PlanModel(QObject):
                          else schema.SECTION_BURIAL)
         text = ev.audit_note(
             f"{schema.section_kind_label(inserted_kind, self.method)} KP "
-            f"{schema.format_kp(lo)}-{schema.format_kp(hi)} inserted", reason)
-        note_specs = [((lo + hi) / 2.0,
-                       lambda existing: ev.append_note(existing, text))]
+            f"{schema.format_kp(lo)} to {schema.format_kp(hi)} inserted in "
+            f"{schema.section_kind_label(section.get('kind'), self.method)} KP "
+            f"{schema.format_kp(section_start)} to {schema.format_kp(section_end)}", reason)
+        note_specs = [(mid, lambda existing: ev.append_note(existing, text)) for mid in
+                      ((section_start + lo) / 2, (lo + hi) / 2, (hi + section_end) / 2)]
         return self._write_events_and_sections(
             change_log.ACTION_INSERT_SECTION, section_id, candidate, reason,
             note_specs)
@@ -3189,7 +3197,7 @@ class PlanModel(QObject):
             text += f" (Insufficient Information dismissed {ranges})"
         audit = ev.audit_note(text, reason)
         note_specs = [((span_lo + span_hi) / 2.0,
-                       self._fold_notes_fn(span_lo, span_hi, audit))]
+                       lambda existing: ev.append_note(existing, audit))]
         # A range merged into a burial section is a burial resolution: the
         # engineer accepted burial across the gap, so later Generate runs
         # must keep it burial (a skip merge keeps today's skip dismissal).
@@ -3337,7 +3345,7 @@ class PlanModel(QObject):
             text += f" (Insufficient Information resolved as {kind_label}: {ranges})"
         audit = ev.audit_note(text, reason)
         note_specs = [((span_lo + span_hi) / 2.0,
-                       self._fold_notes_fn(span_lo, span_hi, audit))]
+                       lambda existing: ev.append_note(existing, audit))]
         resolve_kind = (generation.RESOLVE_BURIAL
                         if target_kind == schema.SECTION_BURIAL
                         else generation.RESOLVE_SKIP)
@@ -3377,24 +3385,9 @@ class PlanModel(QObject):
             f"{schema.section_kind_label(section.get('kind') or '', self.method)}"
             f" KP {schema.format_kp(start)}-{schema.format_kp(end)} removed, "
             "neighbours merged", reason)
-        # The neighbours either side merge into the survivor, so the notes
-        # fold spans from the left neighbour's start to the right one's end.
-        span_lo, span_hi = start, end
-        for other in self.sections:
-            try:
-                other_lo = float(other.get("start_kp"))
-                other_hi = float(other.get("end_kp"))
-            except (TypeError, ValueError):
-                continue
-            if abs(other_hi - start) <= 1e-6:
-                span_lo = min(span_lo, other_lo)
-            if abs(other_lo - end) <= 1e-6:
-                span_hi = max(span_hi, other_hi)
-        note_specs = [((start + end) / 2.0,
-                       self._fold_notes_fn(span_lo, span_hi, audit))]
+        note_specs = [((start + end) / 2, lambda existing: ev.append_note(existing, audit))]
         return self._write_events_and_sections(
-            change_log.ACTION_DELETE_SECTION, section_id, remaining, reason,
-            note_specs)
+            change_log.ACTION_DELETE_SECTION, section_id, remaining, reason, note_specs)
 
     def _dismiss_insufficient_section(self, section: Dict,
                                       reason: str = "") -> bool:
@@ -3411,7 +3404,7 @@ class PlanModel(QObject):
             f"Insufficient Information KP {schema.format_kp(start)}-"
             f"{schema.format_kp(end)} dismissed", reason)
         note_specs = [((start + end) / 2.0,
-                       self._fold_notes_fn(start, end, audit))]
+                       lambda existing: ev.append_note(existing, audit))]
         return self._write_events_and_sections(
             change_log.ACTION_DISMISS_INSUFFICIENT,
             str(section.get("section_id") or ""),
@@ -3452,7 +3445,7 @@ class PlanModel(QObject):
                 f"{schema.format_kp(end)} resolved as {kind_label} "
                 "(no data)", reason)
             note_specs.append(((start + end) / 2.0,
-                               self._fold_notes_fn(start, end, audit)))
+                               lambda existing, text=audit: ev.append_note(existing, text)))
         target = ",".join(sorted(wanted))
         if as_kind == schema.SECTION_SKIP:
             return self._write_events_and_sections(
@@ -3482,38 +3475,6 @@ class PlanModel(QObject):
             change_log.ACTION_RESOLVE_INSUFFICIENT, target,
             remaining, reason, note_specs,
             dismiss=[(a, b, generation.RESOLVE_BURIAL) for a, b in ranges])
-
-    def _fold_notes_fn(self, span_lo: float, span_hi: float,
-                       audit: str) -> Callable[[str], str]:
-        """Notes rewriter folding the manual notes of every current section
-        strictly inside ``[span_lo, span_hi]`` into the target, then
-        appending the audit note. Sections replaced by a merge/delete lose
-        their rows, so their notes would otherwise silently disappear;
-        sections that merely touch the span boundary survive unchanged and
-        keep their own notes."""
-        tol = 1e-6
-        old_notes: List[str] = []
-        for section in sorted(self.sections,
-                              key=lambda s: float(s.get("start_kp") or 0.0)):
-            try:
-                lo = float(section.get("start_kp"))
-                hi = float(section.get("end_kp"))
-            except (TypeError, ValueError):
-                continue
-            if hi <= span_lo + tol or lo >= span_hi - tol:
-                continue
-            note = (section.get("notes") or "").strip()
-            if note:
-                old_notes.append(note)
-
-        def apply(existing: str) -> str:
-            out = existing
-            for note in old_notes:
-                if note not in out:
-                    out = ev.append_note(out, note)
-            return ev.append_note(out, audit)
-
-        return apply
 
     # -- generation ----------------------------------------------------------
     def apply_generation(self, output: generation.GenerationOutput,
@@ -3549,7 +3510,6 @@ class PlanModel(QObject):
             params.dismissed_insufficient)
         if run_entries or "dismissed_insufficient" in stored_params:
             stored_params["dismissed_insufficient"] = run_entries
-            self.plan["params_json"] = json.dumps(stored_params)
         summary = dict(output.summary)
         summary["context"] = generation.context_to_dict(output)
         gen_row = {
@@ -3563,31 +3523,38 @@ class PlanModel(QObject):
             "proposal_diff_json": json.dumps(output.proposal_diff or {}),
         }
 
-        def write() -> None:
+        stored_params.pop("plan_stale_reasons", None)
+        plan_after = dict(self.plan, status=schema.PLAN_STATUS_DRAFT, params_json=json.dumps(stored_params),
+                          rpl_fingerprint=self.current_rpl_fingerprint())
+
+        def write():
+            self._current_header(before[schema.TABLE_PLAN][0])
+            if (self.store.list_events(self.plan_id) != before[schema.TABLE_EVENT]
+                    or self.store.list_sections(self.plan_id) != before[schema.TABLE_SECTION]):
+                raise _DraftChanged("The saved events or sections changed. Reload this plan before generating.")
             self.store.save_generation(gen_row)
             self.store.save_events(self.plan_id, output.events)
             self.store.save_sections(self.plan_id, output.sections)
-            self.events = self.store.list_events(self.plan_id)
-            self.sections = self.store.list_sections(self.plan_id)
-            self.plan["status"] = schema.PLAN_STATUS_DRAFT
-            stored_params.pop("plan_stale_reasons", None)
-            self.plan["params_json"] = json.dumps(stored_params)
-            self.plan["rpl_fingerprint"] = self.current_rpl_fingerprint()
-            self.store.save_plan(self.plan)
+            saved_events = self.store.list_events(self.plan_id)
+            saved_sections = self.store.list_sections(self.plan_id)
+            self.store.save_plan(plan_after)
             deactivated = [dict(row, active=0) for row in previously_active]
             self.store.append_change(
                 self.plan_id, change_log.ACTION_GENERATE, generation_id,
                 before=before,
                 after={
-                    schema.TABLE_EVENT: [dict(e) for e in self.events],
-                    schema.TABLE_SECTION: [dict(s) for s in self.sections],
+                    schema.TABLE_EVENT: saved_events,
+                    schema.TABLE_SECTION: saved_sections,
                     schema.TABLE_GENERATION: deactivated + [gen_row],
-                    schema.TABLE_PLAN: [dict(self.plan)],
+                    schema.TABLE_PLAN: [plan_after],
                 })
+            return saved_events, saved_sections
 
-        ok, _ = self._store_transaction("save the generation", write)
+        ok, saved = self._store_transaction("save the generation", write)
         if not ok:
             return False
+        self.plan = plan_after
+        self.events, self.sections = saved
         self.context = generation.context_from_dict(summary["context"])
         self.refresh_layers(parts=("sections", "events"))
         self.planChanged.emit()
@@ -3670,20 +3637,20 @@ class PlanModel(QObject):
         else:
             self._layer_timer.start()
 
-    def flush_layer_refresh(self, ensure: bool = True) -> None:
+    def flush_layer_refresh(self, ensure: bool = True, *, keep_on_failure=False) -> bool:
         """Write a debounced layer refresh now (dock close / unload).
 
         ``ensure=False`` writes the plan file only and adds nothing to the
         QGIS project — for a project that is being cleared.
         """
-        self._flush_layer_refresh(ensure=ensure)
+        return self._flush_layer_refresh(ensure=ensure, keep_on_failure=keep_on_failure)
 
-    def _flush_layer_refresh(self, ensure: bool = True) -> None:
+    def _flush_layer_refresh(self, ensure: bool = True, *, keep_on_failure=False) -> bool:
         self._layer_timer.stop()
         parts = sorted(self._pending_layer_parts)
         self._pending_layer_parts = set()
         if not parts or not self.plan or self.route is None:
-            return
+            return True
         try:
             from . import bas_model
 
@@ -3701,7 +3668,11 @@ class PlanModel(QObject):
                     QgsProject.instance(), self.store.gpkg_path, self.plan,
                     parts=parts, bas_fields=bas_model.layer_fields(bas_columns))
         except Exception as exc:
+            if keep_on_failure:
+                self._pending_layer_parts.update(parts)
             self.storeError.emit(f"Plan layers could not be refreshed: {exc}")
+            return False
+        return True
 
     # -- export --------------------------------------------------------------
     def export_events_csv(self) -> str:

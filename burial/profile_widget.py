@@ -70,6 +70,8 @@ from . import ui_helpers
 from . import events as ev
 from . import generation, schema
 from .risk_scale import DEFAULT_SCALE
+from .profile_guides import plot_band
+from .profile_guides_ui import DepthGuides
 
 _PEN_STYLE = getattr(Qt, "PenStyle", Qt)
 _FRAME_VLINE = getattr(QFrame, "Shape", QFrame).VLine
@@ -523,12 +525,18 @@ class BurialProfileWidget(QWidget):
             self._series_toggles[key] = box
             toggle_row.addWidget(box)
         toggle_row.addStretch(1)
+        self._limit_curves = {}
+        self.limit_legend = QLabel()
+        self.limit_legend.setContentsMargins(8, 0, 8, 0)
+        self.limit_legend.setWordWrap(True)
+        self.limit_legend.hide()
 
         self._slope_pane = QWidget()
         pane_layout = QVBoxLayout(self._slope_pane)
         pane_layout.setContentsMargins(0, 0, 0, 0)
         pane_layout.setSpacing(0)
         pane_layout.addLayout(toggle_row)
+        pane_layout.addWidget(self.limit_legend)
         pane_layout.addWidget(self.slope_plot, 1)
         self._slope_pane.setVisible(False)
 
@@ -725,6 +733,8 @@ class BurialProfileWidget(QWidget):
 
         self._curve = item.plot([], [], pen=pg.mkPen("#1f77b4", width=2),
                                 name="Depth", connect="finite")
+        self.guides = DepthGuides(item)
+        self._depth_pane.layout().insertWidget(1, self.guides.legend)
         # Peak-preserving decimation: a naive stride can hide exactly the
         # narrow bathymetric spikes burial planning cares about.
         try:
@@ -1543,6 +1553,21 @@ class BurialProfileWidget(QWidget):
         self._slope_pane.setVisible(bool(visible))
         self._update_kp_axis_titles()
 
+    def set_slope_limits(self, limits, source=""):
+        for key, color in (("up", "#ab5600"), ("down", "#ab5600"), ("port", "#66358b"), ("starboard", "#66358b")):
+            runs = limits.get(key, [])
+            if not runs and key not in self._limit_curves:
+                continue
+            if key not in self._limit_curves:
+                pen = pg.mkPen(color, width=1.6, style=_PEN_STYLE.DashLine)
+                self._limit_curves[key] = self.slope_plot.plot([], [], pen=pen, connect="finite")
+            xs, ys, _ = plot_band(runs)
+            self._limit_curves[key].setData(xs, ys, connect="finite")
+        self.limit_legend.setText(
+            f"{source} limits · dashed orange: uphill/downhill pitch · dashed purple: cross tilt (±)"
+            if any(limits.values()) else f"{source} limits · no limits specified for this scope")
+        self.limit_legend.setVisible(bool(source))
+
     def _update_kp_axis_titles(self):
         # Keep KP ticks on every detail plot, including when lower plots are
         # scrolled out of view. Only the last detail plot needs the units title.
@@ -1895,6 +1920,8 @@ class BurialProfileWidget(QWidget):
                 return
 
     def clear(self) -> None:
+        self.guides.set_runs({})
+        self.set_slope_limits({})
         self._hover_timer.stop()
         self._hover_kp = None
         self.set_route_extent()

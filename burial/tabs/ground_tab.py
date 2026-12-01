@@ -374,8 +374,8 @@ class GroundTab(QWidget):
         self.plot.set_units(self._working, self.model.ground_classes)
         scope = self.model.gen_params().scope
         self.plot.set_scope(scope.start_km, scope.end_km)
-        self.plot.set_target_runs(self.model.target_runs()
-                                  if self.model.plan else [])
+        show_target = self.model.profile_guides().get("target", {}).get("ground", True)
+        self.plot.set_target_runs(self.model.target_runs() if self.model.plan and show_target else [])
         self.numeric.render()
         self.cpts.render()
         self._refresh_horizons()
@@ -813,7 +813,7 @@ class GroundTab(QWidget):
         if not path:
             return
         try:
-            with open(path, "w", encoding="utf-8", newline="") as handle:
+            with open(path, "w", encoding="utf-8-sig", newline="") as handle:
                 handle.write(ground_model.units_csv(
                     self.model.plan, self._working, self.model.ground_classes))
         except OSError as exc:

@@ -29,6 +29,7 @@ from qgis.PyQt.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSplitter,
+    QStyledItemDelegate,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -48,7 +49,7 @@ from ...qgis_compat import (
     qt_exec,
 )
 from .. import events as ev
-from .. import schema
+from .. import schema, section_notes
 from .. import target_depth
 from .. import tools as tools_mod
 from .. import ui_helpers
@@ -138,6 +139,18 @@ def _status_colors():
 
 
 _VERTICAL = getattr(Qt, "Orientation", Qt).Vertical
+
+
+class _NotesDelegate(QStyledItemDelegate):
+    def displayText(self, value, locale):
+        return section_notes.note_summary(str(value or ""))
+
+    def setEditorData(self, editor, index):
+        editor.setText(section_notes.manual_text(str(index.data(Qt.ItemDataRole.EditRole) or "")))
+
+    def setModelData(self, editor, model, index):
+        existing = str(index.data(Qt.ItemDataRole.EditRole) or "")
+        model.setData(index, section_notes.replace_manual(existing, editor.text()), Qt.ItemDataRole.EditRole)
 
 
 class SectionRangeDialog(QDialog):
@@ -304,6 +317,7 @@ class BuilderTab(QWidget):
         events_layout.addLayout(events_header)
         self.events_table = QTableWidget(0, len(_EVENT_COLUMNS))
         self.events_table.setHorizontalHeaderLabels(_EVENT_COLUMNS)
+        self.events_table.setItemDelegateForColumn(_EVENT_NOTES_COL, _NotesDelegate(self.events_table))
         self.events_table.verticalHeader().setVisible(False)
         self.events_table.setSelectionBehavior(SELECTION_BEHAVIOR_SELECT_ROWS)
         self.events_table.setSelectionMode(SELECTION_MODE_EXTENDED)
@@ -383,6 +397,14 @@ class BuilderTab(QWidget):
         sections_layout.setContentsMargins(0, 0, 0, 0)
         sections_header = QHBoxLayout()
         sections_header.addWidget(QLabel("Sections"))
+        self.section_order = QComboBox()
+        for label, direction in (("Installation order", 0), ("Increasing KP", 1), ("Decreasing KP", -1)):
+            self.section_order.addItem(label, direction)
+        self.section_order.setToolTip("Row order only. Start and end columns always give the low and high KP.")
+        sections_header.addWidget(self.section_order)
+        self.add_column = QPushButton("Add note column…")
+        self.add_column.clicked.connect(self._add_note_column)
+        sections_header.addWidget(self.add_column)
         sections_header.addStretch(1)
         self.sections_filter = QLineEdit()
         self.sections_filter.setPlaceholderText("Filter…")
@@ -396,6 +418,11 @@ class BuilderTab(QWidget):
         sections_layout.addLayout(sections_header)
         self.sections_table = QTableWidget(0, len(_SECTION_COLUMNS))
         self.sections_table.setHorizontalHeaderLabels(_SECTION_COLUMNS)
+        self.sections_table.horizontalHeader().setSectionsMovable(True)
+        self.events_table.horizontalHeader().setSectionsMovable(True)
+        self._note_columns = []
+        self.sections_table.setItemDelegateForColumn(_SECTION_NOTES_COL, _NotesDelegate(self.sections_table))
+        self.section_order.currentIndexChanged.connect(self._refresh_sections)
         self.sections_table.verticalHeader().setVisible(False)
         self.sections_table.setSelectionBehavior(SELECTION_BEHAVIOR_SELECT_ROWS)
         self.sections_table.setSelectionMode(SELECTION_MODE_EXTENDED)
@@ -440,24 +467,14 @@ class BuilderTab(QWidget):
         self.sections_table.cellDoubleClicked.connect(
             lambda row, column: self._goto_section_row(row)
             if column not in (_SECTION_START_COL, _SECTION_END_COL,
-                              _SECTION_NOTES_COL) + _SECTION_COMBO_COLS
+                              _SECTION_NOTES_COL) + _SECTION_COMBO_COLS and column < len(_SECTION_COLUMNS)
             else None)
         sections_layout.addWidget(self.sections_table, 1)
 
         section_hint = QLabel(
-            "Edit Start/End KP directly to move a boundary (a confirmation "
-            "shows the exact KP and optional reason). Set conclusion and "
-            "confidence in the table, or right-click a selection to set "
-            "several at once, mark final, split, merge or delete. Select 2+ "
-            "sections of the same kind to merge; deleting a section merges "
-            "its neighbours into one. Insufficient Information sections can "
-            "be resolved as skips or burial sections (right-click, or the "
-            "Resolve Insufficient Information… button for every short one "
-            "at once) — the no-data range stays flagged — or merged into a "
-            "selected neighbour. Merge → gives any selected span one "
-            "outcome (burial or skip), absorbing rows of the other kind "
-            "and keeping the boundary pairs consistent. Edits append an "
-            "audit note to the affected Notes cells (still freely editable).")
+            "Drag column headings to rearrange them. Right-click a heading to choose columns, "
+            "or a row to split, merge, resolve a skip or inspect its KP history. "
+            "Hover over Notes for all entries. Double-click a note or an unlocked boundary to edit it.")
         section_hint.setWordWrap(True)
         section_hint.setStyleSheet(ui_helpers.hint_style())
         sections_layout.addWidget(section_hint)
@@ -592,7 +609,7 @@ class BuilderTab(QWidget):
             self.import_button.setEnabled(bool(self.model.plan)
                                           and not self.cancel_button.isEnabled())
 
-            events = self.model.events
+            events = sorted(self.model.events, key=ev.travel_key(self.model.direction))
             status_colors = _status_colors()
             lock_header = self.events_table.horizontalHeaderItem(
                 _EVENT_LOCKED_COL)
@@ -631,6 +648,8 @@ class BuilderTab(QWidget):
                             color = status_colors.get(event.get("status") or "")
                             if color is not None:
                                 item.setForeground(QBrush(color))
+                        if j == _EVENT_NOTES_COL and value:
+                            item.setToolTip(section_notes.note_detail(value))
                         self.events_table.setItem(i, j, item)
             self._apply_filter(self.events_table, self.events_filter)
         finally:
@@ -672,7 +691,7 @@ class BuilderTab(QWidget):
                      if e.get("source") == schema.EVENT_SOURCE_CLIENT)
         curated = sum(1 for s in self.model.sections
                       if s.get("conclusion") or s.get("confidence")
-                      or s.get("notes") or s.get("skip_handling")
+                      or s.get("notes") or section_notes.values(s) or s.get("skip_handling")
                       or s.get("state") == schema.SECTION_STATE_FINAL)
         parts = []
         if manual:
@@ -683,7 +702,7 @@ class BuilderTab(QWidget):
             parts.append(f"{locked} lock(s)")
         if curated:
             parts.append(f"{curated} section(s) with conclusions, "
-                         "confidence, notes, skip handling or final state")
+                         "confidence, notes (including named columns), skip handling or final state")
         summary = ("This will discard " + ", ".join(parts) + "."
                    if parts else
                    "No manual changes were found — this simply rebuilds the "
@@ -801,7 +820,18 @@ class BuilderTab(QWidget):
     def _refresh_sections(self) -> None:
         self._loading = True
         try:
-            sections = self.model.sections
+            direction = self.section_order.currentData() or self.model.direction
+            sections = schema.ordered_sections(self.model.sections, direction)
+            self.add_column.setEnabled(bool(self.model.plan_id))
+            columns = self.model.section_note_columns()
+            if columns != self._note_columns:
+                self._note_columns = columns
+                self.sections_table.setColumnCount(len(_SECTION_COLUMNS) + len(columns))
+                for i, name in enumerate(columns, len(_SECTION_COLUMNS)):
+                    self.sections_table.setHorizontalHeaderItem(i, QTableWidgetItem(name))
+                ui_helpers.apply_saved_column_visibility(
+                    self.sections_table, "SubseaCableTools/BurialPlanner/builder_sections_columns",
+                    (0, _SECTION_START_COL, _SECTION_END_COL), _SECTION_DEFAULT_HIDDEN)
             refs = schema.section_refs(sections, self.model.direction,
                                        self.model.label_method)
             ref_legend = schema.section_ref_legend(self.model.label_method, sections)
@@ -856,6 +886,8 @@ class BuilderTab(QWidget):
                     reasons,
                     section.get("notes") or "",
                 ]
+                custom = section_notes.values(section)
+                values.extend(section_notes.cell_text(custom.get(name)) for name in self._note_columns)
                 combos: Dict[int, tuple] = {}
                 if editable:
                     combos[_SECTION_CONCLUSION_COL] = (
@@ -883,7 +915,7 @@ class BuilderTab(QWidget):
                 for j, value in enumerate(values):
                     item = QTableWidgetItem(value)
                     flags = editable_flags
-                    if j == _SECTION_NOTES_COL:
+                    if j == _SECTION_NOTES_COL or j >= len(_SECTION_COLUMNS):
                         flags |= Qt.ItemFlag.ItemIsEditable
                     boundary = (start_event if j == _SECTION_START_COL else
                                 end_event if j == _SECTION_END_COL else None)
@@ -918,8 +950,8 @@ class BuilderTab(QWidget):
                         item.setToolTip(ref_legend)
                     if j == _SECTION_REASONS_COL:
                         item.setToolTip(reasons)
-                    if j == _SECTION_NOTES_COL and value:
-                        item.setToolTip(value)
+                    if (j == _SECTION_NOTES_COL or j >= len(_SECTION_COLUMNS)) and value:
+                        item.setToolTip(section_notes.note_detail(value) if j == _SECTION_NOTES_COL else value)
                     table.setItem(i, j, item)
 
     # -- drop-down cells (delegate callbacks) ---------------------------------
@@ -1061,6 +1093,8 @@ class BuilderTab(QWidget):
     def _selected_event_ids(self) -> List[str]:
         ids = []
         for index in self.events_table.selectionModel().selectedRows():
+            if self.events_table.isRowHidden(index.row()):
+                continue
             item = self.events_table.item(index.row(), 0)
             if item is not None:
                 ids.append(item.data(ITEM_DATA_USER_ROLE))
@@ -1069,6 +1103,8 @@ class BuilderTab(QWidget):
     def _selected_section_ids(self) -> List[str]:
         ids = []
         for index in self.sections_table.selectionModel().selectedRows():
+            if self.sections_table.isRowHidden(index.row()):
+                continue
             item = self.sections_table.item(index.row(), 0)
             if item is not None:
                 ids.append(item.data(ITEM_DATA_USER_ROLE))
@@ -1166,6 +1202,7 @@ class BuilderTab(QWidget):
         suffix = f" ({selected_count} selected)" if selected_count > 1 else ""
         menu = QMenu(self)
         go_action = menu.addAction("Go to section on map and profile")
+        menu.addAction("History for this KP range…", lambda: self.dock.review_tab.show_range_history(section))
         start_action = menu.addAction(
             f"Go to start KP {schema.format_kp(section.get('start_kp'))}")
         end_action = menu.addAction(
@@ -1290,11 +1327,11 @@ class BuilderTab(QWidget):
         elif chosen == range_tool_action:
             self._set_tool_for_range(section)
         elif chosen == notes_action:
-            text, ok = QInputDialog.getText(
+            text, ok = QInputDialog.getMultiLineText(
                 self, "Set notes",
-                f"Notes for the {len(wanted)} selected section(s) "
-                "(replaces existing notes):",
-                QLineEdit.EchoMode.Normal, section.get("notes") or "")
+                f"Replace authored notes for {len(wanted)} selected section(s). "
+                "Each section keeps its automatic adjustment entries.",
+                section_notes.manual_text(section.get("notes") or ""))
             if ok:
                 self._apply_section_field("notes", text)
         elif chosen == final_action:
@@ -1334,7 +1371,8 @@ class BuilderTab(QWidget):
             if not self.confirm_move_event(event_id, new_kp):
                 self.refresh()
         elif item.column() == _EVENT_NOTES_COL:
-            self.model.set_event_notes(event_id, item.text())
+            if not self.model.set_event_notes(event_id, item.text()):
+                self.refresh()
 
     def confirm_move_event(self, event_id: str, new_kp: float) -> bool:
         """Confirm and apply an event move; the shared entry point for
@@ -1503,15 +1541,41 @@ class BuilderTab(QWidget):
             if not self.confirm_move_event(event_id, new_kp):
                 self._refresh_sections()
             return
-        if column != _SECTION_NOTES_COL:
+        if column != _SECTION_NOTES_COL and column < len(_SECTION_COLUMNS):
             return
-        id_item = self.sections_table.item(item.row(), 0)
-        section_id = id_item.data(ITEM_DATA_USER_ROLE) if id_item else ""
-        if section_id:
+        section = self._section_for_row(item.row())
+        if section:
             from .. import change_log
 
-            self.model.update_section(section_id, {"notes": item.text()},
-                                      action=change_log.ACTION_EDIT_SECTION)
+            updates = {"notes": item.text()}
+            if column >= len(_SECTION_COLUMNS):
+                name = self._note_columns[column - len(_SECTION_COLUMNS)]
+                custom = section_notes.values(section)
+                if section_notes.cell_text(custom.get(name)) == item.text():
+                    return
+                if item.text():
+                    custom[name] = item.text()
+                else:
+                    custom.pop(name, None)
+                updates = {"user_notes_json": json.dumps(custom, ensure_ascii=False)}
+            if not self.model.update_section(section["section_id"], updates, action=change_log.ACTION_EDIT_SECTION):
+                self._refresh_sections()
+
+    def _add_note_column(self):
+        from ..io_csv import SECTION_COLUMNS
+        header = dict(self.model.plan)
+        name, ok = QInputDialog.getText(self, "Add section note column", "Column name")
+        name = name.strip()
+        if not ok or not name or self.model.plan_id != header.get("plan_id"):
+            return
+        reserved = [*_SECTION_COLUMNS, *SECTION_COLUMNS, *self._note_columns]
+        if name.casefold() in {s.casefold() for s in reserved}:
+            QMessageBox.warning(self, "Add section note column", "A column already uses that name.")
+            return
+        if not self.dock.ensure_extended_file("A named section note column") or self.model.plan_id != header.get("plan_id"):
+            return
+        self.model.update_gen_params({"section_note_columns": [*self._note_columns, name]},
+                                     reason=f"Added section note column {name}", stale=False, expected_header=header)
 
     def _deferred_section_edit(self, section_id: str, field: str,
                                value: str) -> None:
@@ -2033,9 +2097,11 @@ class BuilderTab(QWidget):
             if field == "skip_handling" \
                     and section.get("kind") != schema.SECTION_SKIP:
                 continue
-            if (section.get(field) or "") == (value or ""):
+            updated = (section_notes.replace_manual(section.get("notes") or "", value)
+                       if field == "notes" else value)
+            if (section.get(field) or "") == (updated or ""):
                 continue
-            self.model.update_section(section_id, {field: value}, action=action)
+            self.model.update_section(section_id, {field: updated}, action=action)
 
     def _apply_section_tool(self, tool_id: str, config_id: str) -> None:
         """Bulk-assign tool + configuration to the selected burial sections.

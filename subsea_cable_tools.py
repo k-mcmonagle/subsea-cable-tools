@@ -301,7 +301,7 @@ class SubseaCableTools:
         # Re-add / repair Cable Route Workbench and Burial Planner layers
         # whenever a project is opened, without requiring the docks themselves
         # to be opened.
-        for slot in (self._restore_workbench_layers, self._restore_burial_layers):
+        for slot in (self._restore_workbench_layers, self._restore_burial_layers, self._restore_comment_labels):
             try:
                 self.iface.projectRead.connect(slot)
                 self._project_hooks.append(slot)
@@ -312,6 +312,17 @@ class SubseaCableTools:
         # The plugin may have been enabled while a project is already open.
         self._restore_workbench_layers()
         self._restore_burial_layers()
+        self._restore_comment_labels()
+
+    def _restore_comment_labels(self):
+        from qgis.core import QgsProject
+        from .route_comments.map_layers import LABELS_PROP, LAYER_PROP, upgrade_labels
+
+        project = QgsProject.instance()
+        for layer in project.mapLayers().values():
+            if layer.customProperty(LAYER_PROP) in ("points", "ranges") and layer.customProperty(LABELS_PROP):
+                if upgrade_labels(layer):
+                    project.setDirty(True)
 
     def _restore_workbench_layers(self):
         """Self-heal workbench layers for the current project (cheap no-op

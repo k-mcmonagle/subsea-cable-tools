@@ -21,7 +21,7 @@ import io
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import events as ev
-from . import schema
+from . import schema, section_notes
 from . import target_depth
 from . import tools as tools_mod
 
@@ -91,7 +91,7 @@ def events_csv(plan: Dict, events: Sequence[Dict], generation_id: str = "",
             event.get("source") or "",
             event.get("status") or "",
             int(event.get("locked") or 0),
-            event.get("notes") or "",
+            ev.export_note(event.get("notes") or ""),
         ])
     return buf.getvalue()
 
@@ -167,12 +167,14 @@ def sections_csv(plan: Dict, sections: Sequence[Dict], generation_id: str = "",
     for line in metadata_lines(plan, generation_id):
         buf.write(line + "\r\n")
     writer = csv.writer(buf, lineterminator="\r\n")
-    writer.writerow(SECTION_COLUMNS)
+    custom_columns = section_notes.note_columns(plan)
+    writer.writerow(SECTION_COLUMNS + custom_columns)
     refs = schema.section_refs(sections, int(plan.get("direction") or 1),
                                tools_mod.plan_label_method(plan, tools))
     target_default = target_depth.plan_default(plan)
     target_ranges = target_depth.plan_ranges(plan)
-    for section in sections:
+    for section in schema.ordered_sections(sections, plan.get("direction") or 1):
+        custom = section_notes.values(section)
         start_kp = section.get("start_kp")
         end_kp = section.get("end_kp")
         start_lat, start_lon = _position_text(route, start_kp)
@@ -195,12 +197,12 @@ def sections_csv(plan: Dict, sections: Sequence[Dict], generation_id: str = "",
             (schema.SKIP_HANDLING_LABELS.get(section.get("skip_handling") or "", "")
              if section.get("kind") == schema.SECTION_SKIP else ""),
             (target_depth.format_span(target_depth.depth_span(
-                target_default, target_ranges, start_kp, end_kp))
+                target_default, target_ranges, start_kp, end_kp), separator=" to ")
              if section.get("kind") == schema.SECTION_BURIAL else ""),
             section.get("reason_json") or "",
             report_mod.section_reason_text(section),
-            section.get("notes") or "",
-        ])
+            ev.export_note(section.get("notes") or ""),
+        ] + [section_notes.cell_text(custom.get(name)) for name in custom_columns])
     return buf.getvalue()
 
 

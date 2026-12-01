@@ -82,7 +82,10 @@ def test_comment_register_from_a_newer_version() -> bool:
     # A newer version's register, without a column this version would add.
     conn = sqlite3.connect(path)
     with conn:
-        conn.execute("ALTER TABLE rc_attachment DROP COLUMN caption")
+        # Build the empty legacy fixture using SQL available with QGIS 3.22.
+        conn.execute("DROP TABLE rc_attachment")
+        columns = ", ".join(f'"{name}" {kind}' for name, kind in rc_store.ATTACH_COLUMNS if name != "caption")
+        conn.execute(f"CREATE TABLE rc_attachment (fid INTEGER PRIMARY KEY, {columns})")
     conn.close()
     _set_meta(path, "rc_meta", "schema_version", "2")
     checks = {}

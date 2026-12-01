@@ -96,8 +96,8 @@ def test_data_file_location() -> bool:
         "no file made by asking": os.path.exists(default) == existed,
         "no entry": state_new == (None, location.STATE_NONE) and entry_new is None,
         "beside the plan file": beside == os.path.join(folder, "burial_plans", "Cable S1_burial_data.gpkg"),
-        "plans name": location.data_path_for_plans(r"C:\x\Job_burial_plans.gpkg") == os.path.join(
-            r"C:\x", "Job_burial_data.gpkg") and location.data_path_for_plans("/x/plans.gpkg").endswith(
+        "plans name": location.data_path_for_plans(os.path.join(folder, "Job_burial_plans.gpkg")) == os.path.join(
+            folder, "Job_burial_data.gpkg") and location.data_path_for_plans(os.path.join(folder, "plans.gpkg")).endswith(
             "plans_burial_data.gpkg"),
         "created on use": os.path.isfile(beside) and state_used == (beside, location.STATE_OK),
         "forgotten on clear": state_cleared == (None, location.STATE_NONE),

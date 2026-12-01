@@ -171,11 +171,11 @@ def depth_span(default: Optional[float], ranges: Sequence[Dict],
     return min(depths), max(depths)
 
 
-def format_span(span: Optional[Tuple[float, float]]) -> str:
+def format_span(span: Optional[Tuple[float, float]], separator="–") -> str:
     if span is None:
         return ""
     lo, hi = span
-    return f"{lo:g}" if abs(hi - lo) < 1e-9 else f"{lo:g}–{hi:g}"
+    return f"{lo:g}" if abs(hi - lo) < 1e-9 else f"{lo:g}{separator}{hi:g}"
 
 
 def summary_text(default: Optional[float], ranges: Sequence[Dict]) -> str:

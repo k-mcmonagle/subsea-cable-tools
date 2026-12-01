@@ -43,6 +43,7 @@ from ..qgis_compat import (CONTEXT_MENU_POLICY_CUSTOM, MESSAGEBOX_NO, MESSAGEBOX
                            TOOLBUTTON_POPUP_MODE_INSTANT, TOOLBUTTON_POPUP_MODE_MENU_BUTTON, WINDOW_HINT_CLOSE,
                            WINDOW_HINT_CUSTOMIZE, WINDOW_HINT_MIN_MAX, WINDOW_HINT_TITLE, WINDOW_TYPE_WINDOW, QAction,
                            qt_exec)
+from ..project_lifecycle import project_teardown_slots
 from . import map_layers, model
 from .dialogs import (SETTINGS, ChoicesDialog, CommentForm, DuplicateSetDialog, EditPositionDialog, ExportDialog,
                       FieldsDialog, ImportDialog, LabelDialog, NewCommentDialog, RenumberDialog, default_author,
@@ -51,7 +52,7 @@ from .place import CommentPlaceTool
 from .preview import PositionPreview, TableKpPreview
 from .pictures import MAX_PIXELS, PicturePanel, ThumbnailCache, image_size, pictures_from_mime
 from .route_ref import POSITION_COLUMNS, CaptureRoute, ReferenceChecker, location_without_route
-from .store import CommentStore, CommentStoreError, ConflictError, attachments_dir_for, is_register
+from .store import CommentStore, CommentStoreError, ConflictError, attachments_dir_for, is_register, parse_wkt
 from .widgets import (COND_COLORS, EDITABLE, ID_ROLE, AdaptiveSplitter, CommentDelegate, CommentProxy,
                       CommentTableModel, ThreadView, readable_selection)
 
@@ -164,7 +165,8 @@ class RouteCommentsDock(QDockWidget):
         project.projectSaved.connect(self._project_saved)
         project.layerTreeRoot().visibilityChanged.connect(self._tree_visibility_changed)
         project.layersWillBeRemoved.connect(self._layers_leaving)
-        project.aboutToBeCleared.connect(self._stop_placing)   # its route layer is about to go
+        for signal, slot in project_teardown_slots(project, self._stop_placing):
+            signal.connect(slot)
         self._project_connected = True
         self._on_project_changed()
 
@@ -460,6 +462,12 @@ class RouteCommentsDock(QDockWidget):
         form_layout.setContentsMargins(2, 4, 2, 0)
         self.form = CommentForm(inner, text_lines=3, show_state=False)
         self.form.changed.connect(self._on_form_changed)
+        self.coordinates = QLabel()
+        self.coordinates.setTextFormat(Qt.TextFormat.PlainText)
+        self.coordinates.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse |
+                                                 Qt.TextInteractionFlag.TextSelectableByKeyboard)
+        self.coordinates.setWordWrap(True)
+        form_layout.addWidget(self.coordinates)
         self.position_button = QPushButton("Edit position…")
         self.position_button.setToolTip("Change the KP, KP range or map coordinates and update the map")
         self.position_button.clicked.connect(self.edit_position)
@@ -1730,6 +1738,8 @@ class RouteCommentsDock(QDockWidget):
         self.current_id = cid
         self._dirty = False
         comment = self.by_id.get(cid) if cid else None
+        self.coordinates.setText(self._coordinate_text(comment))
+        self.coordinates.setVisible(bool(self.coordinates.text()))
         if comment is None:
             n = len(self.selected_ids())
             self.editor_title.setText(f"{n} comments selected — right-click the table to set their status or "
@@ -1794,6 +1804,26 @@ class RouteCommentsDock(QDockWidget):
                           f"{comment.get('kp_basis') or ''}<br>ID {comment.get('comment_id')}"
                           + (f" · external ID {comment.get('ext_id')}" if comment.get("ext_id") else ""))
         self._update_enabled()
+
+    @staticmethod
+    def _coordinate_text(comment):
+        if not comment or comment.get("ref_kind") == model.REF_GENERAL:
+            return ""
+        # The register geometry is always WGS84, even after the project CRS
+        # or original route changes. geom_wkt is in the original capture CRS.
+        geometry = parse_wkt(comment.get("wkt"))
+        if geometry:
+            kind, points = geometry
+            def pair(point):
+                return f"{point[1]:.8f}, {point[0]:.8f}"
+            if kind == "LineString":
+                return (f"WGS84 (latitude, longitude)\nStart   {pair(points[0])}\n"
+                        f"End     {pair(points[-1])}")
+            return f"WGS84 (latitude, longitude)\n{pair(points[0])}"
+        if comment.get("lat") is not None and comment.get("lon") is not None:
+            label = "Start   " if comment.get("ref_kind") == model.REF_KP_RANGE else ""
+            return f"WGS84 (latitude, longitude)\n{label}{comment['lat']:.8f}, {comment['lon']:.8f}"
+        return ""
 
     def _set_quick(self, comment: Optional[Dict]) -> None:
         """The header's status and priority choices, showing ``comment``'s."""
@@ -2708,7 +2738,7 @@ class RouteCommentsDock(QDockWidget):
                                  (project.layersWillBeRemoved, self._layers_leaving),
                                  (project.cleared, self._on_project_changed),
                                  (project.projectSaved, self._project_saved),
-                                 (project.aboutToBeCleared, self._stop_placing)):
+                                 *project_teardown_slots(project, self._stop_placing)):
                 try:
                     signal.disconnect(slot)
                 except (TypeError, RuntimeError):

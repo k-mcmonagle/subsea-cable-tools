@@ -24,7 +24,7 @@ Add stays on after each comment (like QGIS's own digitising tools), so you can a
 
 A short form opens with the author, today's date, the first status and the default priority already filled in, plus the location (KP, KP range, or latitude/longitude), which you can edit. The proposed position is previewed on the map as you change it; **Zoom to preview** brings it into view. Type the comment and press **Ctrl+Enter**. Tags and the set's custom fields are under **More fields**.
 
-The KP Mouse Tool's other right-click entries are unchanged.
+To copy coordinates without creating a comment, use the KP Mouse Tool's **Copy KP info with coordinates** menu.
 
 ## The dock
 
@@ -39,7 +39,7 @@ Below the table is the selected comment. Drag the bar between them to share the 
 
 - **Header**: the comment's number and location, its **status** and **priority** (a change is saved at once), the up and down arrows (**Alt+Up** / **Alt+Down**) to step through the comments in the table's order, and **Follow on the map**, which pans the map to each comment you select here when it is out of view.
 - **Thread**: the comment and its replies as a conversation, oldest first, with your own replies on the right. Type a reply and press **Send** (Ctrl+Enter). **Send & close** sends the reply (if you typed one) and sets the set's first closed status. On a closed comment the same button is **Send & reopen**. The thread shows each status change. Each message has a **⋯** button (or right-click it) to copy, edit or delete it. **Edit** opens the text in place: **Save** (Ctrl+Enter) or **Cancel** (Esc). An edited reply is marked *edited*. Editing a reply that changed the status keeps that change. Editing the comment itself works like editing its text in the table. If you move to another comment with an edit still open, you are asked whether to save it. Deleting the comment from the thread deletes it with its replies and images, as **Delete…** does. Deleting a reply that changed the status (*Send & close*) asks whether to put the status back. That is offered while the status is still the one the reply set and no later reply has changed it.
-- **Details**: every other field of the comment. Edit it and **Save** (Ctrl+S).
+- **Details** shows the comment fields and selectable WGS84 coordinates in latitude, longitude order. Select the point or either range endpoint and copy it with Ctrl+C. The coordinates come from the saved register geometry, so they are available even when the original route is offline. Use **Save** (Ctrl+S) for field edits.
 - **Images**: the comment's images, beside the thread when the dock is wide and under it when it is narrow. The pane is small while the comment has no image. Zoom with the mouse wheel, drag to pan, and right-click to fit or show the image at actual size. Double-click opens it in your image viewer. When there are several images, the thumbnails and arrows switch between them. Add images with **Add…**, by dropping image files on the pane, or with **Paste** (**Ctrl+V** anywhere outside a text box), for example a screenshot. **Show on map** puts the image in the comment's map label (see below).
 
 ## Copying, moving and renumbering

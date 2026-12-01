@@ -92,8 +92,8 @@ def group_of(name: str, declared=None) -> str:
 
 
 def _is_testcase_base(node: ast.expr) -> bool:
-    text = ast.unparse(node) if hasattr(ast, "unparse") else ""
-    return text.endswith("TestCase")
+    name = node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
+    return name.endswith("TestCase")
 
 
 def _imports_toplevel_processing(tree: ast.Module) -> bool:

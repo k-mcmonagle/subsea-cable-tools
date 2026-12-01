@@ -36,6 +36,7 @@ fresh wheel without re-applying these:
   `multiprocess/`, `configfile.py`, `widgets/RemoteGraphicsView.py`.
 * `pyqtgraph/__init__.py` - no longer imports the removed modules.
 * `pyqtgraph/icons/icons.svg` - removed editor-only absolute export paths.
+* `pyqtgraph/graphicsItems/GraphicsItem.py` defers two SVG type annotations so plots import on QGIS 3.22 builds using Python 3.8.
 * `pyqtgraph/Qt/__init__.py` - drops the `subprocess`-based `loadUiType`
   helper for PySide; provides a narrow PyQt5 graphics-item QVariant conversion
   normalisation used by `GraphicsObject.py` and `ViewBox.py` when a removed

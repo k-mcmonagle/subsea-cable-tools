@@ -41,7 +41,7 @@ import sqlite3
 import tempfile
 import time
 
-from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsExpression, QgsExpressionContext,
+from qgis.core import (Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsExpression, QgsExpressionContext,
                        QgsExpressionContextUtils, QgsFeature, QgsGeometry, QgsPointClusterRenderer, QgsPointXY,
                        QgsProject, QgsRectangle, QgsVectorFileWriter, QgsVectorLayer)
 from qgis.PyQt.QtCore import QCoreApplication, QEvent, QPoint, QSettings, Qt
@@ -810,7 +810,7 @@ def _red_pixels(image):
     return count
 
 
-def _render_comment(layer, wkt, scale=5000, size=500):
+def _render_comment(layer, wkt, scale=5000, size=500, count_labels=False):
     """The layer drawn around a comment at ``scale`` (96 dpi, Web Mercator)."""
     from qgis.core import (QgsExpressionContext, QgsExpressionContextUtils, QgsMapRendererCustomPainterJob,
                            QgsMapSettings)
@@ -837,7 +837,72 @@ def _render_comment(layer, wkt, scale=5000, size=500):
     job.start()
     job.waitForFinished()
     painter.end()
+    if count_labels:
+        return len(job.takeLabelingResults().allLabels())
     return image
+
+
+def test_label_tiers_and_saved_coordinates(folder):
+    """Count actual map labels after project reload, including repair of older styles."""
+    from ..subsea_cable_tools import SubseaCableTools
+    from qgis.core import QgsPalLayerSettings
+    store, set_id, _other, _rows = _dense_register(folder, n=1)
+    layers = map_layers.CommentLayers()
+    project = QgsProject.instance()
+    try:
+        layers.show(store.path, set_id, "Comments")
+        settings = map_layers.LabelSettings()
+        centres = {"points": "POINT(3.03 55.03)", "ranges": "POINT(3.01 55.0025)"}
+        path = os.path.join(folder, "tiers.qgz")
+        def label_counts():
+            return [_render_comment(layers.find(kind), centre, scale, count_labels=True)
+                    for kind, centre in centres.items() for scale in (10000, 100000, 500000)]
+        map_layers.apply_labels([layers.find(k) for k in centres], settings)
+        assert project.write(path)
+        project.clear()
+        assert project.read(path)
+        assert label_counts() == [1] * 6
+        # Reproduce the XML written by the old rule builder. Retain a custom label.
+        for kind in centres:
+            layer = layers.find(kind)
+            labeling = layer.labeling().clone()
+            layer.setCustomProperty(map_layers.LABELS_PROP, settings.to_json())
+            for rule in labeling.rootRule().children():
+                outer, inner = map_layers._tier_scales(settings)[rule.description()]
+                rule.setMinimumScale(outer * 1.001)
+                rule.setMaximumScale(inner * 1.001)
+                if rule.description() == "Short":
+                    pal = QgsPalLayerSettings(rule.settings())
+                    pal.fieldName = "'Custom label'"
+                    rule.setSettings(pal)
+            layer.setLabeling(labeling)
+        assert project.write(path)
+        project.clear()
+        assert project.read(path)
+        SubseaCableTools._restore_comment_labels(None)
+        assert label_counts() == [1] * 6
+        for kind in centres:
+            layer = layers.find(kind)
+            short = next(r for r in layer.labeling().rootRule().children() if r.description() == "Short")
+            assert short.settings().fieldName == "'Custom label'"
+            assert not map_layers.upgrade_labels(layer)
+            # A style the user deliberately changes after the repair stays theirs.
+            customized = layer.labeling().clone()
+            for rule in customized.rootRule().children():
+                rule.setMaximumScale(0)
+                rule.setMinimumScale(0)
+            layer.setLabeling(customized)
+            assert not map_layers.upgrade_labels(layer)
+        locations = {row["ref_kind"]: dock_module.RouteCommentsDock._coordinate_text(row)
+                     for row in store.list_comments(set_id)}
+        assert "55.03000000, 3.03000000" in locations[model.REF_LOCATION]
+        assert "Start   55.00000000, 3.00000000\nEnd     55.00500000, 3.02000000" in locations[model.REF_KP_RANGE]
+        assert not dock_module.RouteCommentsDock._coordinate_text({"ref_kind": model.REF_GENERAL})
+        return _result("one rendered point and range label per scale after reopen/repair; selectable WGS84 endpoints", True)
+    finally:
+        layers.remove()
+        project.clear()
+        store.close()
 
 
 def test_review_panel(folder):
@@ -942,19 +1007,22 @@ def test_review_panel(folder):
         comment = dock.by_id[cid]
         checks["map image saved"] = bool(comment["map_image"]) and comment["map_image"].endswith(".png") \
             and dock.pictures.on_map.isChecked() and dock.pictures.current_id() == pasted
-        checks["old labels updated when asked"] = any("not set to show images" in str(q) for q in asked) and \
-            not map_layers.labels_predate_images(points)
-        settings = map_layers.label_settings_of(points)
-        feature = next(f for f in points.getFeatures() if f["comment_id"] == cid)
-        context = QgsExpressionContext(QgsExpressionContextUtils.globalProjectLayerScopes(points))
-        context.setFeature(feature)
-        html = str(QgsExpression(settings.label_expression()).evaluate(context) or "")
-        # The image is found beside the file the layer reads (an HTML-escaped path, not a stored URL).
-        checks["label HTML: image, text escaped"] = html.startswith('<div><img src="') and \
-            ("review folder &amp; co/review_attachments/" + comment["map_image"]) in html and \
-            "&lt;b&gt;&amp;&lt;/b&gt;" in html and "<b>" not in html
         image = _render_comment(points, comment["wkt"])
-        checks["image drawn in the map label"] = _red_pixels(image) > 300
+        if Qgis.QGIS_VERSION_INT >= 34000:
+            checks["old labels updated when asked"] = any("not set to show images" in str(q) for q in asked) and \
+                not map_layers.labels_predate_images(points)
+            settings = map_layers.label_settings_of(points)
+            feature = next(f for f in points.getFeatures() if f["comment_id"] == cid)
+            context = QgsExpressionContext(QgsExpressionContextUtils.globalProjectLayerScopes(points))
+            context.setFeature(feature)
+            html = str(QgsExpression(settings.label_expression()).evaluate(context) or "")
+            checks["label HTML: image, text escaped"] = html.startswith('<div><img src="') and \
+                ("review folder &amp; co/review_attachments/" + comment["map_image"]) in html and \
+                "&lt;b&gt;&amp;&lt;/b&gt;" in html and "<b>" not in html
+            checks["image drawn in the map label"] = _red_pixels(image) > 300
+        else:
+            checks["text label on older QGIS"] = _red_pixels(image) == 0 and \
+                _render_comment(points, comment["wkt"], count_labels=True) >= 1
         image.save(os.path.join(folder, "label.png"))
         dock.pictures.on_map.setChecked(False)
         settle()
@@ -1292,6 +1360,7 @@ def run_all():
                          lambda: test_new_register_in_a_new_project(tempfile.mkdtemp(dir=temp)),
                          lambda: test_register_opens_as_gpkg_layer(tempfile.mkdtemp(dir=temp)),
                          test_convention_token_unmeasured_utm,
+                         lambda: test_label_tiers_and_saved_coordinates(tempfile.mkdtemp(dir=temp)),
                          lambda: test_layers_saved_with_project(tempfile.mkdtemp(dir=temp))):
                 try:
                     results.append(test())

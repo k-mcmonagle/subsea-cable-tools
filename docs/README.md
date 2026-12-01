@@ -2,7 +2,18 @@
 
 The top-level [README](../README.md) is the short introduction and tool list. User-facing calculation assumptions are in [KP and bathymetry methods](KP_AND_BATHYMETRY.md); release changes are in [CHANGELOG.md](../CHANGELOG.md).
 
+## Project files
+
+New project files suggest a subfolder beside the saved QGIS project: `burial_plans/`, `workbench/`, `planner/`, `span_analysis/`, `cable_lay/` or `route_comments/`. Choose another location in the file dialog if needed. Additional plans or scenarios use the already open GeoPackage. Existing files stay in their current locations; the plugin does not move or copy them. The cable type library keeps its shared, user-selected location.
+
+To reorganise an existing project, close QGIS, move the GeoPackages, then reopen the project. Keeping each filename and using the suggested subfolder allows automatic recovery of recognised files. For another folder or a renamed file, open the relevant tool and use **Plan file → Open existing plans** (Burial Planner), **File → Open existing Workbench**, or the tool's **Open** action. Matching broken layers are repaired in place, keeping their IDs and styles. If QGIS shows its unavailable-layer dialog for another folder, keep the unavailable layers so the tool can relink them. Save the QGIS project after relinking. A missing saved file is not replaced with a new empty database, and ambiguous matches require you to choose the file.
+
+Move a Route Comments register's `<filename>_attachments` folder alongside its GeoPackage so its images remain available. For an unsaved QGIS project, file suggestions use a writable QGIS profile folder instead.
+
 ## Methods
+
+- [Burial Planner](BURIAL_PLANNER.md) — editing and tracing sections, BAS and profile guides, and recovery of plan files.
+- [Seabed description assembly](SEABED_DESCRIPTION_ASSEMBLY.md) — matching imported annotation, leaders and soil polygons.
 
 - [RPL event comparison](RPL_EVENT_COMPARISON.md) — pairing design and as-laid events, offset conventions, filters and the report.
 

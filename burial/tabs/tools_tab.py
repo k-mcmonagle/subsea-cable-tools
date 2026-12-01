@@ -112,11 +112,12 @@ class DxfParamsDialog(QDialog):
 class ToolDialog(QDialog):
     """Edit one bp_tool row (identity, configurations, footprint)."""
 
-    def __init__(self, tool: Optional[Dict] = None, parent=None):
+    def __init__(self, tool: Optional[Dict] = None, parent=None, *, save=None):
         super().__init__(parent)
         self.setWindowTitle("Burial tool")
         self.resize(760, 520)
         self._tool = dict(tool or {})
+        self._save = save
         self._footprint_wkt = str(self._tool.get("footprint_wkt") or "")
         self._footprint_info = {
             "source": self._tool.get("footprint_source") or "",
@@ -151,7 +152,7 @@ class ToolDialog(QDialog):
         configs_layout = QVBoxLayout(configs_box)
         hint = QLabel(
             "e.g. a plough's jetting vs passive modes or share-length "
-            "options. All values are user-entered (metres); leave blank "
+            "options. Enter dimensions in metres and slope limits in degrees. Leave blank "
             "when not applicable. The Plan Builder assigns a configuration "
             "per section.")
         hint.setWordWrap(True)
@@ -163,8 +164,8 @@ class ToolDialog(QDialog):
         for column, key in enumerate(_CONFIG_KEYS):
             header_item = self.configs_table.horizontalHeaderItem(column)
             if header_item is not None and key in numeric_keys:
-                header_item.setToolTip("Metres. Leave blank when not "
-                                       "applicable.")
+                header_item.setToolTip("Magnitude in degrees (0 to 90). Leave blank for no limit."
+                                       if key.endswith("_deg") else "Metres. Leave blank when not applicable.")
         self.configs_table.verticalHeader().setVisible(False)
         self.configs_table.setSelectionBehavior(SELECTION_BEHAVIOR_SELECT_ROWS)
         self.configs_table.setSelectionMode(SELECTION_MODE_SINGLE)
@@ -228,15 +229,17 @@ class ToolDialog(QDialog):
 
     def _configs(self) -> List[Dict]:
         configs: List[Dict] = []
+        originals = {c.get("config_id"): c for c in tools_mod.parse_configs(self._tool)}
         for row in range(self.configs_table.rowCount()):
             def cell(column: int, row: int = row) -> str:
                 item = self.configs_table.item(row, column)
                 return (item.text() if item is not None else "").strip()
 
-            config: Dict = {}
             id_item = self.configs_table.item(row, 0)
-            config["config_id"] = (id_item.data(ITEM_DATA_USER_ROLE)
-                                   if id_item is not None else "") or schema.new_id()
+            config_id = (id_item.data(ITEM_DATA_USER_ROLE) if id_item is not None else "") or schema.new_id()
+            previous = originals.get(config_id, {})
+            config = {k: v for k, v in previous.items() if k not in _CONFIG_KEYS}
+            config["config_id"] = config_id
             for column, key in enumerate(_CONFIG_KEYS):
                 text = cell(column)
                 if key in ("label", "mode", "source_ref", "notes"):
@@ -249,6 +252,8 @@ class ToolDialog(QDialog):
                             f"Configuration row {row + 1}: "
                             f"'{text}' is not a number "
                             f"({_CONFIG_COLUMNS[column]}).")
+                    if key.endswith("_deg") and not 0 <= config[key] <= 90:
+                        raise ValueError(f"Configuration row {row + 1}: enter a slope limit from 0 to 90 degrees.")
             if not tools_mod.config_label(config):
                 raise ValueError(
                     f"Configuration row {row + 1} needs a label.")
@@ -301,9 +306,11 @@ class ToolDialog(QDialog):
                                 "The tool needs a name.")
             return
         try:
-            self._configs()
+            row = self.result_row()
         except ValueError as exc:
             QMessageBox.warning(self, "Burial Planner", str(exc))
+            return
+        if self._save is not None and not self._save(row):
             return
         self.accept()
 
@@ -451,21 +458,23 @@ class ToolsTab(QWidget):
         return tools_mod.tool_by_id(self.model.tools, tool_id or "")
 
     # -- actions -------------------------------------------------------------
+    def _save_tools(self, rows, expected=None):
+        if tools_mod.has_slope_limits(rows) and not self.dock.ensure_extended_file("Tool configuration slope limits"):
+            return []
+        return self.model.save_tools(rows, expected=expected)
+
     def _add_tool(self) -> None:
-        dialog = ToolDialog(parent=self)
-        if qt_exec(dialog) != DIALOG_ACCEPTED:
-            return
-        if self.model.save_tool(dialog.result_row()):
+        dialog = ToolDialog(parent=self, save=lambda row: self._save_tools([row]))
+        if qt_exec(dialog) == DIALOG_ACCEPTED:
             self._flash("Tool registered.")
 
     def _edit_tool(self) -> None:
         tool = self._selected_tool()
         if tool is None:
             return
-        dialog = ToolDialog(tool, parent=self)
-        if qt_exec(dialog) != DIALOG_ACCEPTED:
-            return
-        if self.model.save_tool(dialog.result_row()):
+        dialog = ToolDialog(tool, parent=self,
+                            save=lambda row: self._save_tools([row], {tool["tool_id"]: tool}))
+        if qt_exec(dialog) == DIALOG_ACCEPTED:
             self._flash("Tool updated.")
 
     def _delete_tool(self) -> None:
@@ -495,7 +504,7 @@ class ToolsTab(QWidget):
             QMessageBox.warning(self, "Burial Planner",
                                 f"The registry could not be read: {exc}")
             return
-        existing = {str(t.get("tool_id") or "") for t in self.model.tools}
+        existing = {t["tool_id"]: t for t in self.model.tools}
         updated = sum(1 for r in rows if r.get("tool_id") in existing)
         if updated:
             answer = QMessageBox.question(
@@ -506,7 +515,8 @@ class ToolsTab(QWidget):
                 MESSAGE_BOX_YES | MESSAGE_BOX_NO, MESSAGE_BOX_NO)
             if answer != MESSAGE_BOX_YES:
                 return
-        saved = len(self.model.save_tools(rows))
+        expected = {r["tool_id"]: existing.get(r["tool_id"]) for r in rows if r.get("tool_id")}
+        saved = len(self._save_tools(rows, expected))
         self._flash(
             f"Imported {saved} tool(s)"
             + (f" ({updated} updated existing)" if updated else "") + ".")

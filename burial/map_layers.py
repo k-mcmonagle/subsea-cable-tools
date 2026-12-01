@@ -23,6 +23,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from qgis.core import (
     QgsMapLayer,
+    QgsMapLayerStyle,
     QgsProject,
     QgsRasterLayer,
     QgsVectorLayer,
@@ -1469,6 +1470,40 @@ def remove_plan_layers(project: Optional[QgsProject], gpkg_path: str, plan: Dict
 
 
 # -- project-open self-healing ----------------------------------------------
+
+
+def working_copy_layers(project, path):
+    """Loaded plan tables and outputs in this file, excluding external input layers."""
+    result = []
+    for layer in project.mapLayers().values():
+        if layer.providerType() != "ogr":
+            continue
+        source = layer.source()
+        table = layer_name_from_source(source, path)
+        if table and (table in schema.REGISTRY_TABLES or table == schema.CPT_LAYER_NAME or _burial_layer_name(source)):
+            result.append(layer)
+    return result
+
+
+def follow_working_copy(layers, new_path):
+    """Keep layer IDs, styles and source options. Restore the original sources if a switch fails."""
+    changed = []
+    try:
+        for layer in layers:
+            source = layer.source()
+            style = QgsMapLayerStyle()
+            style.readFromLayer(layer)
+            changed.append((layer, source, style))
+            uri = new_path + "|" + source.split("|", 1)[1]
+            layer.setDataSource(uri, layer.name(), "ogr")
+            if not layer.isValid() or not layer_name_from_source(layer.source(), new_path):
+                raise ValueError(f"Could not connect {layer.name()} to the working copy.")
+            style.writeToLayer(layer)
+    except Exception:
+        for layer, source, style in reversed(changed):
+            layer.setDataSource(source, layer.name(), "ogr")
+            style.writeToLayer(layer)
+        raise
 
 
 def _burial_layer_name(source: str) -> str:

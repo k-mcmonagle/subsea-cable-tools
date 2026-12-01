@@ -142,7 +142,7 @@ class CptQgisTests(unittest.TestCase):
     def test_storage_layer_reload_and_removal(self):
         campaign, built = self.campaign()
         self.assertEqual(self.model.save_cpt_campaign(campaign, built["cpts"], built["readings"]), "c1")
-        self.assertEqual(int(self.store.read_meta()["schema_version"]), schema.SCHEMA_VERSION)
+        self.assertEqual(int(self.store.read_meta()["schema_version"]), schema.SHARED_SCHEMA_VERSION)
         (row,) = self.store.list_cpt_campaigns()
         self.assertEqual((row["name"], row["revision"], len(row["config"]["files"])), ("Route A CPTs", "Rev 0", 2))
         cpts = self.store.list_cpts()

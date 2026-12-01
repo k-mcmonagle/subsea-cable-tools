@@ -37,12 +37,14 @@ def _integrity(conn: sqlite3.Connection) -> None:
 
 
 def checked_snapshot(source: str, target: str, *, rebuild_indexes: bool = False,
-                     timeout: float = 60.0) -> str:
+                     timeout: float = 60.0, prepare_copy=None) -> str:
     """Create a new, validated SQLite snapshot, including committed WAL data.
 
     Never overwrite an existing path. An index rebuild operates only on the new
     copy. No unreadable tables/rows are skipped; unsuccessful output is removed.
     A separate read-only connection also works when QGIS owns all live handles.
+    An optional prepare_copy callback updates the destination in one transaction
+    before the final integrity check.
     """
     if os.path.realpath(source) == os.path.realpath(target):
         raise ValueError("Choose a new file; the source must be preserved.")
@@ -61,6 +63,10 @@ def checked_snapshot(source: str, target: str, *, rebuild_indexes: bool = False,
             dest.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
             # Standalone file for hand-off: do not leave a WAL dependency.
             dest.execute("PRAGMA journal_mode=DELETE")
+            if prepare_copy is not None:
+                with dest:
+                    dest.execute("BEGIN IMMEDIATE")
+                    prepare_copy(dest)
             if rebuild_indexes:
                 dest.execute("REINDEX")
                 dest.commit()

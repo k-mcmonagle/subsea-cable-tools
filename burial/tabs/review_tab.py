@@ -9,6 +9,8 @@ from typing import Dict
 from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -16,6 +18,7 @@ from qgis.PyQt.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QTableWidgetItem,
     QVBoxLayout,
@@ -30,8 +33,9 @@ from ...qgis_compat import (
     MESSAGE_BOX_YES,
     SELECTION_BEHAVIOR_SELECT_ROWS,
     SELECTION_MODE_SINGLE,
+    qt_exec,
 )
-from .. import io_csv, report, schema
+from .. import change_log, io_csv, report, schema, section_notes
 from .. import ui_helpers
 
 _LOG_COLUMNS = ["Seq", "When (UTC)", "User", "Action", "Target", "Reason"]
@@ -55,7 +59,7 @@ class ReviewTab(QWidget):
         filter_row.addWidget(QLabel("Filter:"))
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText(
-            "action, user, target, reason or timestamp…")
+            "Action, user, reason, KP 12.5 or KP 12 to 14…")
         # Debounced: the log query re-runs 250 ms after typing stops, not
         # per keystroke (long histories hit the store each time).
         self._filter_timer = QTimer(self)
@@ -65,6 +69,9 @@ class ReviewTab(QWidget):
         self.filter_edit.textChanged.connect(
             lambda _t: self._filter_timer.start())
         filter_row.addWidget(self.filter_edit, 1)
+        self.details_button = QPushButton("Change details…")
+        self.details_button.clicked.connect(self._show_details)
+        filter_row.addWidget(self.details_button)
         self.rollback_button = QPushButton("Rollback to before selected…")
         self.rollback_button.setToolTip(
             "Restore the plan to the state just before the selected log "
@@ -81,9 +88,8 @@ class ReviewTab(QWidget):
         self.log_table.setSelectionMode(SELECTION_MODE_SINGLE)
         self.log_table.horizontalHeader().setSectionResizeMode(
             len(_LOG_COLUMNS) - 1, HEADER_RESIZE_MODE_STRETCH)
-        self.log_table.itemSelectionChanged.connect(
-            lambda: self.rollback_button.setEnabled(
-                self.log_table.currentRow() >= 0))
+        self.log_table.itemSelectionChanged.connect(self._log_selection)
+        self.log_table.cellDoubleClicked.connect(lambda *_: self._show_details())
         log_layout.addWidget(self.log_table, 1)
         layout.addWidget(log_box, 1)
 
@@ -175,9 +181,12 @@ class ReviewTab(QWidget):
 
     def _refresh_log(self) -> None:
         needle = (self.filter_edit.text() or "").lower()
-        entries = self.model.store.list_change_log(self.model.plan_id) \
+        span = change_log.history_query(needle)
+        entries = self.model.store.list_change_log(self.model.plan_id, headings_only=span is None) \
             if self.model.plan else []
-        if needle:
+        if span is not None:
+            entries = [entry for entry, _details in reversed(change_log.range_history(entries, span))]
+        elif needle:
             entries = [e for e in entries
                        if needle in (e.get("action") or "").lower()
                        or needle in (e.get("reason") or "").lower()
@@ -201,7 +210,60 @@ class ReviewTab(QWidget):
                     if j == 4 and len(target) > 12:
                         item.setToolTip(target)
                     self.log_table.setItem(i, j, item)
-        self.rollback_button.setEnabled(self.log_table.currentRow() >= 0)
+        self._log_selection()
+
+    def _log_selection(self):
+        selected = bool(self.log_table.selectionModel().selectedRows())
+        self.details_button.setEnabled(selected)
+        self.rollback_button.setEnabled(selected)
+
+    def _show_details(self):
+        item = self.log_table.item(self.log_table.currentRow(), 0)
+        entry = self.model.store.get_change(item.data(ITEM_DATA_USER_ROLE)) if item else None
+        if entry:
+            details = change_log.builder_details(entry)
+            heading = self._history_heading(entry)
+            if not details:
+                self._history_dialog("Change details", heading + "\n" + self._saved_record(entry))
+            else:
+                self._history_dialog("Change details", heading + "\n" + details, entry)
+
+    @staticmethod
+    def _saved_record(entry):
+        return "\n\n".join(f"{label}\n{json.dumps(json.loads(entry.get(key) or '{}'), indent=2, ensure_ascii=False)}"
+                           for label, key in (("Before", "before_json"), ("After", "after_json")))
+
+    @staticmethod
+    def _history_heading(entry):
+        return " · ".join(str(value) for value in (
+            f"#{entry['seq']}", entry.get("utc"), entry.get("user"),
+            entry.get("action", "").replace("_", " "), entry.get("reason")) if value)
+
+    def show_range_history(self, section):
+        entries = self.model.store.list_change_log(self.model.plan_id)
+        parts = [self._history_heading(entry) + "\n" + details
+                 for entry, details in change_log.range_history(entries, section)]
+        self._history_dialog(f"History for {section_notes.span(section)}",
+                             "\n\n".join(parts) or "No recorded section or event changes in this range.")
+
+    def _history_dialog(self, title, text, entry=None):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        layout = QVBoxLayout(dialog)
+        details = QPlainTextEdit()
+        details.setReadOnly(True)
+        details.setPlainText(text)
+        layout.addWidget(details)
+        if entry:
+            full = QCheckBox("Show full saved record")
+            full.toggled.connect(lambda on: details.setPlainText(
+                self._history_heading(entry) + "\n" + self._saved_record(entry) if on else text))
+            layout.addWidget(full)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(730, 470)
+        qt_exec(dialog)
 
     def _rollback(self) -> None:
         row = self.log_table.currentRow()
@@ -227,7 +289,7 @@ class ReviewTab(QWidget):
         if not path:
             return
         try:
-            with open(path, "w", encoding="utf-8", newline="") as handle:
+            with open(path, "w", encoding="utf-8-sig", newline="") as handle:
                 handle.write(text)
         except OSError as exc:
             QMessageBox.warning(self, "Burial Planner",

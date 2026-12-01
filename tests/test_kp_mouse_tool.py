@@ -389,6 +389,41 @@ def test_canvas_move_event():
         iface.close()
 
 
+def test_copy_clicked_and_nearest_coordinates():
+    from unittest.mock import patch
+    from qgis.gui import QgsMapMouseEvent
+    from qgis.PyQt.QtWidgets import QApplication
+
+    iface = _Iface("EPSG:3857")
+    layer = _layer(["LINESTRING(-2 0, -1 0)"])
+    tool = KPMouseMapTool(iface.canvas, layer, iface, "m", True, False, start_kp_km=12.5)
+    try:
+        pos = QPoint(400, 300)
+        event = QgsMapMouseEvent(iface.canvas, QEvent.Type.MouseButtonPress, pos, Qt.MouseButton.RightButton,
+                                 Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier)
+        # Known Web Mercator projection of (-1.25, -0.01), off an equatorial route.
+        click = QgsPointXY(-139149.363491592, -1113.194913585)
+        tool.last_chainage = 12.5
+        tool.last_mouse_point = QgsPointXY(-222638.98, 0)
+        tool.copyIncludeRKP = tool.copyIncludeDCC = True
+        tool.copyLatLonFormat, tool.copyLatLonStyle = "DDM", "COMMA"
+        def choose_both(menu, *_):
+            submenu = next(a.menu() for a in menu.actions() if a.text() == "Copy KP info with coordinates")
+            return next(a for a in submenu.actions() if a.text() == "With both coordinate pairs")
+        with patch.object(tool, "toMapCoordinates", return_value=click), patch.object(kp_mouse_maptool, "qt_exec", choose_both):
+            tool.canvasPressEvent(event)
+        lines = QApplication.clipboard().text().splitlines()
+        ok = (lines[0] == "KP 95.990" and lines[1] == "rKP 27.830"
+              and abs(float(lines[2].split()[1]) - 1105.74) < 0.03
+              and lines[3:] == ["Cursor: 00°00.6000'S, 001°15.0000'W", "Route KP: 00°00.0000'N, 001°15.0000'W"]
+              and tool._format_ddm(-12.99999999, False) == "013°00.0000'W")
+        return _result("copy uses the right-click in projected CRS, nonzero route origin and four decimal minutes",
+                       ok, repr(lines))
+    finally:
+        tool.cleanup_resources()
+        iface.close()
+
+
 def _depth_raster(folder, name="hover depth"):
     """A small EPSG:4326 depth grid over part of _FEATURES: depth = 50 + 0.1 x column."""
     import numpy as np
@@ -802,6 +837,7 @@ def run_all():
         test_seqno_route_order(),
         test_dense_route_timing(),
         test_canvas_move_event(),
+        test_copy_clicked_and_nearest_coordinates(),
         test_range_ring_cached_and_unchanged(),
         test_cleanup_detaches_canvas_items(),
         test_station_lifecycle(),

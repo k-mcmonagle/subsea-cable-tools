@@ -32,7 +32,7 @@ import os
 import shutil
 import tempfile
 
-from qgis.core import QgsExpressionContextUtils, QgsPalLayerSettings, QgsPointXY, QgsProject, QgsRectangle
+from qgis.core import Qgis, QgsExpressionContextUtils, QgsPalLayerSettings, QgsPointXY, QgsProject, QgsRectangle
 from qgis.PyQt.QtCore import QCoreApplication, QEvent, QPoint, QSettings, Qt
 from qgis.PyQt.QtGui import QColor, QImage, QKeyEvent
 
@@ -102,6 +102,10 @@ def test_images_follow_the_register(folder):
         return _red_pixels(_render_comment(points, comment["wkt"], scale=scale)) > 300
 
     try:
+        if Qgis.QGIS_VERSION_INT < 34000:
+            return _result("older QGIS keeps the attachment and draws a text label",
+                           bool(comment["map_image"]) and not map_layers.labels_show_images(points)
+                           and not drawn() and _render_comment(points, comment["wkt"], count_labels=True) == 1)
         checks["drawn"] = drawn()
         QgsExpressionContextUtils.setProjectVariable(project, var, ELSEWHERE)
         checks["drawn while the variable names another user's folder"] = drawn()
@@ -144,6 +148,7 @@ def test_images_follow_the_register(folder):
             details.dataDefinedProperties().property(key).expressionString())
         # The dock's show() upgrades too (a layer opened from an older project).
         points.setLabeling(_legacy_labeling(settings, width))
+        points.setCustomProperty(map_layers.LABELS_PROP, settings.to_json())
         layers.show(register, set_id, "Comments")
         checks["show() upgrades earlier labels"] = "layer_property" in \
             {r.description(): r for r in points.labeling().rootRule().children()}["Details"].settings().fieldName
@@ -426,9 +431,13 @@ def test_dock_tools(folder):
             dock_module.ImportDialog = ImportDialog
         points = dock.layers.find("points")
         imported = [c for c in dock.comments if c.get("map_image")]
-        checks["import with map images: labels updated to show them"] = len(imported) == 1 and \
-            any("not set to show images" in q for q in asked) and map_layers.labels_show_images(points) and \
-            _red_pixels(_render_comment(points, imported[0]["wkt"])) > 300
+        if Qgis.QGIS_VERSION_INT >= 34000:
+            checks["import with map images: labels updated to show them"] = len(imported) == 1 and \
+                any("not set to show images" in q for q in asked) and map_layers.labels_show_images(points) and \
+                _red_pixels(_render_comment(points, imported[0]["wkt"])) > 300
+        else:
+            checks["import keeps images with text labels on older QGIS"] = len(imported) == 1 and \
+                not map_layers.labels_show_images(points) and _red_pixels(_render_comment(points, imported[0]["wkt"])) == 0
 
         # Duplicate the register: keep the original, then open the copy.
         path = dock.duplicate_register()

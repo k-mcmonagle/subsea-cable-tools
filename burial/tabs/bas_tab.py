@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
-from qgis.PyQt.QtCore import QSettings, Qt
+from qgis.PyQt.QtCore import QSettings, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QBrush, QColor
 from qgis.PyQt.QtWidgets import (
     QApplication,
@@ -62,6 +62,8 @@ _DEFAULT_HIDDEN = ("Src start KP", "Src end KP", "Src RPL", "Re-ref flags")
 
 
 class BasTab(QWidget):
+    previewChanged = pyqtSignal()
+
     def __init__(self, model, dock, parent=None):
         super().__init__(parent)
         self.model = model
@@ -100,8 +102,10 @@ class BasTab(QWidget):
         self.columns_button.setToolTip("Add, rename, retype, reorder or remove "
                                        "the register's columns.")
         self.columns_button.clicked.connect(self._edit_columns)
+        self.guides_button = QPushButton("Profile guides…")
+        self.guides_button.clicked.connect(lambda: self.dock.edit_profile_guides())
         for button in (self.import_button, self.generate_button, self.export_button,
-                       self.rereference_button, self.columns_button):
+                       self.rereference_button, self.columns_button, self.guides_button):
             toolbar.addWidget(button)
         self.show_map = QCheckBox("Show on map")
         self.show_map.setToolTip(
@@ -197,7 +201,7 @@ class BasTab(QWidget):
         has_plan = bool(self.model.plan)
         self.generate_button.setEnabled(has_plan and self.model.route is not None)
         for button in (self.import_button, self.export_button, self.rereference_button,
-                       self.columns_button, self.add_button, self.duplicate_button,
+                       self.columns_button, self.guides_button, self.add_button, self.duplicate_button,
                        self.remove_button, self.sort_button, self.apply_button,
                        self.revert_button):
             button.setEnabled(has_plan)
@@ -234,6 +238,13 @@ class BasTab(QWidget):
         self._refresh_strip()
         self._update_status()
         self._apply_map_visibility()
+        self.previewChanged.emit()
+
+    def profile_rows(self):
+        """Draft rows only while they still use the displayed plan's KP basis."""
+        if self._dirty and self._loaded_plan_id == self.model.plan_id and self._working_basis == self.model.kp_edit_basis():
+            return self._working, self._columns, True
+        return self.model.bas_rows, self.model.bas_columns(), False
 
     def _refresh_strip(self) -> None:
         params = self.model.gen_params()
@@ -438,6 +449,7 @@ class BasTab(QWidget):
     def _mark_dirty(self) -> None:
         self._dirty = True
         self._update_status()
+        self.previewChanged.emit()
 
     def _selected_rows(self) -> List[int]:
         rows = sorted({index.row() for index in self.table.selectedIndexes()})
@@ -844,7 +856,7 @@ class BasTab(QWidget):
         if not path:
             return
         try:
-            with open(path, "w", encoding="utf-8", newline="") as handle:
+            with open(path, "w", encoding="utf-8-sig", newline="") as handle:
                 handle.write(bas_model.rows_csv(self.model.plan, self._working,
                                                 self._columns))
         except OSError as exc:
@@ -900,5 +912,6 @@ class BasTab(QWidget):
                 self.model.save_bas_columns(dialog.columns, reason="BAS columns edited")
             self._rebuild_table()
             self._update_status()
+            self.previewChanged.emit()
             return
         self.model.save_bas_columns(dialog.columns, reason="BAS columns edited")

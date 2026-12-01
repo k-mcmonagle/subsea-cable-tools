@@ -53,13 +53,13 @@ def _plan_row(name="Plan A"):
 def test_create_and_migrate() -> bool:
     store = _store()
     ok = store.exists()
-    ok = ok and store.read_meta().get("schema_version") == str(schema.SCHEMA_VERSION)
+    ok = ok and store.read_meta().get("schema_version") == str(schema.SHARED_SCHEMA_VERSION)
     for table in schema.REGISTRY_TABLES:
         ok = ok and store._table_exists(table)
     # simulate an older stamp: migrate() re-advances and backs up
     store.write_meta("schema_version", "0")
     store.migrate()
-    ok = ok and store.read_meta().get("schema_version") == str(schema.SCHEMA_VERSION)
+    ok = ok and store.read_meta().get("schema_version") == str(schema.SHARED_SCHEMA_VERSION)
     stem, ext = os.path.splitext(store.gpkg_path)
     ok = ok and os.path.exists(f"{stem}.migrate_v0.bak{ext}")
     return _result("create + migrate + backup-before-migrate", ok)
@@ -158,7 +158,7 @@ def test_migrate_v1_adds_rpl_revision() -> bool:
     store.migrate()
     migrated = store.get_plan(plan["plan_id"]) or {}
     stem, ext = os.path.splitext(store.gpkg_path)
-    ok = store.read_meta().get("schema_version") == str(schema.SCHEMA_VERSION)
+    ok = store.read_meta().get("schema_version") == str(schema.SHARED_SCHEMA_VERSION)
     ok = ok and "rpl_revision" in migrated
     ok = ok and os.path.exists(f"{stem}.migrate_v1.bak{ext}")
     return _result("migrate v1 adds RPL revision snapshot", ok)

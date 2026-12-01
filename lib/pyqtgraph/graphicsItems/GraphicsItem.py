@@ -609,8 +609,8 @@ class GraphicsItem(object):
 
     def generateSvg(
             self,
-            nodes: dict[str, Element]
-    ) -> Optional[tuple[Element, list[Element]]]:
+            nodes: 'dict[str, Element]'
+    ) -> 'Optional[tuple[Element, list[Element]]]':
         """Method to override to manually specify the SVG writer mechanism.
 
         Parameters

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Dict, List, Optional, Tuple
 
 from . import schema
@@ -146,6 +147,105 @@ def _load(payload: str) -> TableRows:
     except (ValueError, TypeError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def history_query(text):
+    """Optional explicit KP filter, independent of any surviving section."""
+    number = r"[+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)"
+    match = re.fullmatch(rf"kp\s*({number})(?:\s*(?:to|[-–])\s*({number}))?", text.strip(), re.I)
+    if not match:
+        return None
+    first = float(match[1].replace(",", "."))
+    last = float((match[2] or match[1]).replace(",", "."))
+    return {"start_kp": min(first, last), "end_kp": max(first, last)}
+
+
+def _in_history_range(row, section, is_section):
+    if not row:
+        return False
+    lo, hi = section["start_kp"], section["end_kp"]
+    if not is_section:
+        return row.get("kp") is not None and lo <= row["kp"] <= hi
+    if row.get("section_id") == section.get("section_id"):
+        return True
+    a, b = row.get("start_kp"), row.get("end_kp")
+    if a is None or b is None:
+        return False
+    return a <= lo <= b if lo == hi else a < hi and b > lo
+
+
+def builder_details(entry, section=None):
+    """Readable, on-demand projection of stored deltas, including retired IDs."""
+    from . import section_notes
+
+    payloads = (entry.get("before_json") or "", entry.get("after_json") or "")
+    if not any(f'"{table}"' in payload for payload in payloads for table in (schema.TABLE_SECTION, schema.TABLE_EVENT)):
+        return ""
+    before, after = map(_load, payloads)
+    lines = []
+    for table in (schema.TABLE_SECTION, schema.TABLE_EVENT):
+        key = schema.TABLE_KEYS[table]
+        old = {row[key]: row for row in before.get(table, []) if row.get(key)}
+        new = {row[key]: row for row in after.get(table, []) if row.get(key)}
+        for uid in dict.fromkeys([*old, *new]):
+            a, b = old.get(uid), new.get(uid)
+            row = b or a
+            is_section = table == schema.TABLE_SECTION
+            if section is not None and not any(_in_history_range(r, section, is_section) for r in (a, b)):
+                continue
+            if is_section:
+                label = f"{row.get('kind', '')} {section_notes.span(row)}"
+            else:
+                label = f"{row.get('event_type', '')} at KP {schema.format_kp(row.get('kp'))}"
+            ignored = {key, "plan_id", "seq", "generation_id"}
+            if not (a and b):
+                # The heading already identifies the kind and location.
+                # The complete stored row is available on the log entry.
+                ignored.update(("kind", "start_kp", "end_kp", "kp", "event_type",
+                                "start_event_id", "end_event_id", "length_km", "reason_json"))
+            fields = []
+            for field in dict.fromkeys([*(a or {}), *(b or {})]):
+                if field in ignored:
+                    continue
+                prev, curr = (a or {}).get(field), (b or {}).get(field)
+                if prev == curr or (not a or not b) and (curr if b else prev) in ("", "{}", None):
+                    continue
+                if field == "user_notes_json":
+                    left, right = section_notes.values(a or {}), section_notes.values(b or {})
+                    for name in dict.fromkeys([*left, *right]):
+                        x, y = section_notes.cell_text(left.get(name)), section_notes.cell_text(right.get(name))
+                        if x != y:
+                            fields.append((name, x, y))
+                else:
+                    fields.append((field.replace("_", " "), prev, curr))
+            if a and b and not fields:
+                continue
+            verb = "Updated" if a and b else "Added" if b else "Removed"
+            lines.append(f"{verb} {label}  [{uid}]")
+            for field, prev, curr in fields:
+                if a and b:
+                    value = f"{prev if prev not in (None, '') else '(blank)'}  →  {curr if curr not in (None, '') else '(blank)'}"
+                else:
+                    value = curr if b else prev
+                lines.append(f"    {field}: {value}")
+    return "\n".join(lines)
+
+
+def range_history(entries, section):
+    """Include the corresponding undo or rollback alongside each affected edit."""
+    related = {}
+    history = []
+    for entry in entries:
+        details = builder_details(entry, section)
+        if entry.get("action") == ACTION_ROLLBACK:
+            undone = _load(entry.get("after_json")).get("undone_change_ids") or []
+            numbers = [f"#{related[uid]}" for uid in undone if uid in related]
+            if numbers:
+                details = "Rolled back " + ", ".join(numbers)
+        if details:
+            related[entry["change_id"]] = entry["seq"]
+            history.append((entry, details))
+    return list(reversed(history))
 
 
 def invert_entry(entry: Dict) -> List[Tuple[str, str, object]]:

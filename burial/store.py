@@ -15,10 +15,12 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
+import tempfile
+from contextlib import closing, contextmanager
+from functools import wraps
 from typing import Dict, List, Optional, Sequence
 
-from ..geopackage_health import migration_snapshot
+from ..geopackage_health import checked_snapshot, migration_snapshot, readonly_connection
 
 from qgis.core import QgsCoordinateTransformContext, QgsProject, QgsVectorLayer
 
@@ -30,7 +32,7 @@ from ..processing.cable_lay_parsers import (
 from .. import schema_guard
 from ..plugin_log import log_exception, log_warning
 from ..qgis_compat import WKB_NO_GEOMETRY
-from . import change_log, gpkg_sql, schema
+from . import change_log, gpkg_sql, schema, section_notes, tools
 
 PROJECT_SCOPE = "SubseaCableTools"
 PROJECT_KEY_GPKG = "burial_gpkg"
@@ -54,6 +56,15 @@ def set_project_gpkg_path(path: str, project: Optional[QgsProject] = None) -> No
 def default_project_gpkg_path(project: Optional[QgsProject] = None, prefer_existing: bool = True) -> str:
     project = project or QgsProject.instance()
     return schema.default_gpkg_path(project.fileName(), project.title(), prefer_existing)
+
+
+def _checked_write(method):
+    """Check the live format while holding the same writer lock as the edit."""
+    @wraps(method)
+    def write(self, *args, **kwargs):
+        with self.transaction():
+            return method(self, *args, **kwargs)
+    return write
 
 
 class BurialStore:
@@ -124,9 +135,11 @@ class BurialStore:
         """
         conn = self._sql()
         if conn is None:
+            self._file_meta()
             yield
             return
         with gpkg_sql.transaction(conn):
+            self._sql_file_format(conn)
             yield
 
     def close(self) -> None:
@@ -152,6 +165,48 @@ class BurialStore:
         return open_gpkg_layer(self.gpkg_path, schema.TABLE_META) is not None
 
     def ensure_created(self) -> None:
+        meta = self._file_meta()
+        self._ensure_tables(meta)
+
+    def _file_meta(self) -> Dict:
+        """Check compatibility before opening the WAL writer, including on a refused file."""
+        if self.detached or not os.path.isfile(self.gpkg_path):
+            return {}
+        try:
+            with closing(readonly_connection(self.gpkg_path)) as conn:
+                if not gpkg_sql.table_exists(conn, schema.TABLE_META):
+                    return {}
+                return self._sql_file_format(conn)
+        except sqlite3.Error as exc:
+            if gpkg_sql.is_transient(exc) or gpkg_sql.is_corruption(exc):
+                raise
+            layer = open_gpkg_layer(self.gpkg_path, schema.TABLE_META)
+            if layer is None:
+                raise
+            meta = {f["key"]: f["value"] for f in layer.getFeatures()}
+            self._check_version(meta)
+            if meta.get("schema_version") == "14":
+                sections = open_gpkg_layer(self.gpkg_path, schema.TABLE_SECTION)
+                self._check_notes_field(sections is not None and sections.fields().indexFromName("user_notes_json") >= 0)
+            return meta
+
+    def _sql_file_format(self, conn):
+        meta = dict(conn.execute("SELECT key, value FROM bp_meta WHERE key IN ('schema_version', 'min_compatible_version')"))
+        self._check_version(meta)
+        if meta.get("schema_version") == "14":
+            self._check_notes_field(any(r[1] == "user_notes_json" for r in conn.execute("PRAGMA table_info(bp_section)")))
+        return meta
+
+    @staticmethod
+    def _check_notes_field(present):
+        if not present:
+            raise ValueError("This file records schema 14 but its section notes field is missing. "
+                             "Use Plan file → Check / recover GeoPackages to compare earlier copies.")
+
+    def _check_version(self, meta) -> None:
+        schema_guard.check(meta, schema.SCHEMA_VERSION, f"The plan file {os.path.basename(self.gpkg_path)}")
+
+    def _ensure_tables(self, meta) -> None:
         folder = os.path.dirname(os.path.abspath(self.gpkg_path))
         if folder and not os.path.isdir(folder):
             os.makedirs(folder)
@@ -162,29 +217,28 @@ class BurialStore:
                 created = True
         if created and self._sql_mode is not False:
             self._sql_mode = None  # tables changed under us — re-probe
-        meta = self.read_meta()
         if "schema_version" not in meta:
-            self.write_meta("schema_version", str(schema.SCHEMA_VERSION))
+            self.write_meta("schema_version", str(schema.SHARED_SCHEMA_VERSION))
             self.write_meta("created_utc", schema.utc_now_iso())
 
     def migrate(self) -> None:
-        """Upgrade to the current SCHEMA_VERSION step-wise, backup before each.
+        """Bring older files up to the shared format, with a checked backup at each step.
 
         A file from a newer plugin version raises
         :class:`~..schema_guard.NewerVersionError` before anything is written.
         """
-        if self.exists():
-            schema_guard.check(self.read_meta(), schema.SCHEMA_VERSION,
-                               f"The plan file {os.path.basename(self.gpkg_path)}")
-        meta = self.read_meta() if self.exists() else {}
-        current = int(meta.get("schema_version", schema.SCHEMA_VERSION))
-        if current < schema.SCHEMA_VERSION:
+        self._migrate_shared_format(backup_steps=True)
+
+    def _migrate_shared_format(self, *, backup_steps):
+        meta = self._file_meta()
+        current = int(meta.get("schema_version", schema.SHARED_SCHEMA_VERSION))
+        if backup_steps and current < schema.SHARED_SCHEMA_VERSION:
             if not self.backup_before(f"migrate_v{current}"):
                 raise OSError("The migration was stopped because no checked backup was created.")
-        self.ensure_created()
+        self._ensure_tables(meta)
         first = current
-        while current < schema.SCHEMA_VERSION:
-            if current != first:
+        while current < schema.SHARED_SCHEMA_VERSION:
+            if backup_steps and current != first:
                 if not self.backup_before(f"migrate_v{current}"):
                     raise OSError("The migration was stopped because no checked backup was created.")
             migrator = MIGRATIONS.get(current)
@@ -201,6 +255,83 @@ class BurialStore:
         # Never fall back to a raw copy of a live SQLite file. Failure must
         # stop the migration, and an existing backup must stay untouched.
         return migration_snapshot(self.gpkg_path, schema.sanitize_slug(label))
+
+    def supports_extended_fields(self) -> bool:
+        meta = self._file_meta()
+        minimum = meta.get(schema_guard.MIN_COMPATIBLE_KEY) or meta.get("schema_version") or 0
+        return int(minimum) >= 14 and int(meta.get("schema_version") or 0) >= 14
+
+    def file_version(self) -> int:
+        meta = self._file_meta()
+        if not meta.get("schema_version"):
+            raise ValueError("This plan file has no recorded schema version. Check its saved copies before editing.")
+        return int(meta["schema_version"])
+
+    def _check_extended_rows(self, table, rows):
+        if table == schema.TABLE_SECTION:
+            extended = any(r.get("user_notes_json") not in (None, "", "{}") for r in rows)
+        elif table == schema.TABLE_PLAN:
+            extended = any(section_notes.note_columns(r) for r in rows)
+        elif table == schema.TABLE_TOOL:
+            extended = tools.has_slope_limits(rows)
+        else:
+            return
+        if extended and not self.supports_extended_fields():
+            raise ValueError("Named note columns and tool slope limits need a schema 14 working copy. "
+                             "Choose Plan file → Save upgraded working copy.")
+
+    def create_working_copy(self, path: str, *, extended: bool = True) -> "BurialStore":
+        """Upgrade only on a new path. An editor already open keeps its own original."""
+        def upgrade(conn):
+            meta = dict(conn.execute("SELECT key, value FROM bp_meta"))
+            self._check_version(meta)
+            version = int(meta.get("schema_version") or 0)
+            if version not in (schema.SHARED_SCHEMA_VERSION, 14):
+                raise ValueError("Choose a schema 13 or 14 plan file for the working copy.")
+            fields = {r[1] for r in conn.execute('PRAGMA table_info("bp_section")')}
+            if "user_notes_json" not in fields:
+                if version == 14:
+                    raise ValueError("The schema 14 section notes field is missing. Compare earlier copies first.")
+                conn.execute('ALTER TABLE "bp_section" ADD COLUMN "user_notes_json" TEXT')
+            conn.execute("DELETE FROM bp_meta WHERE key = ?", (schema_guard.MIN_COMPATIBLE_KEY,))
+            conn.execute("UPDATE bp_meta SET value = '14' WHERE key = 'schema_version'")
+
+        def require_unused_name():
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                if os.path.lexists(path + suffix):
+                    raise FileExistsError(f"{path + suffix} already exists. Choose a new filename.")
+
+        path = os.fspath(path)
+        require_unused_name()
+        # Only expose the final name after commit and integrity checking.
+        # No old process can open an intermediate schema-13 copy. Both
+        # publication operations fail if another user wins the same name.
+        with tempfile.TemporaryDirectory(prefix=".burial-copy-", dir=os.path.dirname(os.path.abspath(path))) as folder:
+            staged = os.path.join(folder, "working.gpkg")
+            if extended:
+                checked_snapshot(self.gpkg_path, staged, prepare_copy=upgrade)
+            else:
+                # Historical migrations use both OGR and SQLite, so run them
+                # in an isolated file, release WAL, and check the final result.
+                legacy = os.path.join(folder, "legacy.gpkg")
+                checked_snapshot(self.gpkg_path, legacy)
+                working = BurialStore(legacy, self.transform_context)
+                try:
+                    if working.file_version() > schema.SHARED_SCHEMA_VERSION:
+                        raise ValueError("This file requires a newer format and cannot be downgraded to schema 13.")
+                    # The untouched original and the checked source snapshot
+                    # already cover rollback; disposable intermediate backups
+                    # would multiply disk use on older, multi-step migrations.
+                    working._migrate_shared_format(backup_steps=False)
+                finally:
+                    working.close()
+                checked_snapshot(legacy, staged)
+            require_unused_name()
+            if os.name == "nt":
+                os.rename(staged, path)
+            else:
+                os.link(staged, path)
+        return BurialStore(path, self.transform_context)
 
     # -- generic table access ------------------------------------------------
     def _table_exists(self, table: str) -> bool:
@@ -242,12 +373,18 @@ class BurialStore:
         self._write_table_rows(table, schema.REGISTRY_TABLES[table], list(rows))
 
     def _write_table_rows(self, table: str, specs, rows: List[Dict]) -> None:
+        meta = self._file_meta()
+        self._check_extended_rows(table, rows)
+        if table == schema.TABLE_SECTION and int(meta.get("schema_version") or 0) <= schema.SHARED_SCHEMA_VERSION:
+            specs = [s for s in specs if s[0] != "user_notes_json"]
         write_layer_to_gpkg(self.gpkg_path, table, fields_from_specs(specs),
                             WKB_NO_GEOMETRY, rows, self.transform_context)
 
+    @_checked_write
     def _replace_plan_rows(self, table: str, plan_id: str,
                            rows: Sequence[Dict]) -> None:
         """Replace one plan's rows: targeted SQL, or whole-table legacy."""
+        self._check_extended_rows(table, rows)
         conn = self._sql()
         if conn is not None:
             gpkg_sql.replace_where(conn, table, "plan_id = ?", (plan_id,),
@@ -257,7 +394,9 @@ class BurialStore:
                   if r.get("plan_id") != plan_id]
         self.write_table(table, others + list(rows))
 
+    @_checked_write
     def upsert_rows(self, table: str, rows: Sequence[Dict]) -> None:
+        self._check_extended_rows(table, rows)
         key = schema.TABLE_KEYS[table]
         conn = self._sql()
         if conn is not None:
@@ -269,6 +408,7 @@ class BurialStore:
         merged.extend(rows)
         self.write_table(table, merged)
 
+    @_checked_write
     def delete_rows(self, table: str, keys: Sequence[str]) -> None:
         key_field = schema.TABLE_KEYS[table]
         conn = self._sql()
@@ -280,6 +420,7 @@ class BurialStore:
                      if str(r.get(key_field)) not in drop]
         self.write_table(table, remaining)
 
+    @_checked_write
     def append_rows(self, table: str, rows: Sequence[Dict]) -> None:
         """Append new rows to a registry table without rewriting it.
 
@@ -290,6 +431,7 @@ class BurialStore:
         rejects the append.
         """
         prepared = [dict(r) for r in rows]
+        self._check_extended_rows(table, prepared)
         conn = self._sql()
         if conn is not None:
             gpkg_sql.insert_rows(conn, table, prepared)
@@ -325,6 +467,7 @@ class BurialStore:
         return {r["key"]: r["value"]
                 for r in self.read_table(schema.TABLE_META) if r.get("key")}
 
+    @_checked_write
     def write_meta(self, key: str, value: str) -> None:
         row = {"key": key, "value": value}
         conn = self._sql()
@@ -376,7 +519,7 @@ class BurialStore:
         conn = self._sql()
         if conn is not None:
             # One atomic transaction: the plan can never be half-deleted.
-            with gpkg_sql.transaction(conn):
+            with self.transaction():
                 for table in schema.PLAN_CHILD_TABLES:
                     gpkg_sql.delete_where(conn, table, "plan_id = ?",
                                           (plan_id,))
@@ -703,6 +846,7 @@ class BurialStore:
             profiles.append(row)
         return profiles
 
+    @_checked_write
     def replace_numeric_profiles(self, dataset_id: str, profiles) -> None:
         """Replace every measurement of one dataset (atomic in SQL mode)."""
         rows = []
@@ -775,6 +919,7 @@ class BurialStore:
         row["config_json"] = json.dumps(config, allow_nan=False)
         self.upsert_rows(schema.TABLE_CPT_CAMPAIGN, [row])
 
+    @_checked_write
     def save_cpt_campaign(self, campaign: Dict, cpts: Sequence[Dict],
                           readings: Dict[str, Dict]) -> str:
         """Insert or replace one CPT import and all of its CPTs (call inside
@@ -807,6 +952,7 @@ class BurialStore:
                 self.write_table(table, kept + rows)
         return campaign_id
 
+    @_checked_write
     def delete_cpt_campaign(self, campaign_id: str) -> None:
         """Remove a CPT import and its CPTs (call inside a transaction)."""
         conn = self._sql()
@@ -848,6 +994,7 @@ class BurialStore:
                                  str(r.get("code") or "").casefold()))
         return rows
 
+    @_checked_write
     def save_ground_classes(self, rows: Sequence[Dict]) -> None:
         """Replace the project-scoped soil-class vocabulary."""
         normalised = []
@@ -910,10 +1057,19 @@ class BurialStore:
                                 str(row.get("plan_id") or ""), [row])
         return row["analysis_id"]
 
-    def list_change_log(self, plan_id: str) -> List[Dict]:
+    def list_change_log(self, plan_id: str, headings_only: bool = False) -> List[Dict]:
+        if headings_only:
+            conn = self._sql()
+            if conn is not None:
+                rows = conn.execute("SELECT change_id, seq, utc, user, action, target_id, reason "
+                                    "FROM bp_change_log WHERE plan_id = ? ORDER BY seq", (plan_id,))
+                return [dict(row) for row in rows]
         rows = self.read_plan_table(schema.TABLE_CHANGE_LOG, plan_id)
         rows.sort(key=lambda r: int(r.get("seq") or 0))
         return rows
+
+    def get_change(self, change_id: str) -> Optional[Dict]:
+        return self._get_by_key(schema.TABLE_CHANGE_LOG, "change_id", change_id)
 
     def append_change(self, plan_id: str, action: str, target_id: str = "",
                       before: Optional[Dict] = None, after: Optional[Dict] = None,
@@ -927,7 +1083,7 @@ class BurialStore:
             # serialises writers; nesting joins an enclosing transaction),
             # so two QGIS sessions can never hand out the same seq — a
             # duplicate would make rollback ordering ambiguous.
-            with gpkg_sql.transaction(conn):
+            with self.transaction():
                 row = conn.execute(
                     "SELECT COALESCE(MAX(seq), -1) + 1 FROM "
                     + gpkg_sql.quote_ident(schema.TABLE_CHANGE_LOG)
@@ -951,9 +1107,9 @@ class BurialStore:
 
         Returns the appended rollback entry. History is never deleted.
         """
-        entries = self.list_change_log(plan_id)
-        ops, undone = change_log.rollback_operations(entries, change_id)
         with self.transaction():
+            entries = self.list_change_log(plan_id)
+            ops, undone = change_log.rollback_operations(entries, change_id)
             for table, op, payload in ops:
                 if op == "delete":
                     self.delete_rows(table, list(payload))
@@ -968,6 +1124,7 @@ class BurialStore:
                             rows: List[Dict]) -> int:
         """Create/overwrite a spatial layer (EPSG:4326) from row dicts with
         WKT geometry under ``cable_lay_parsers.WKT_KEY``."""
+        self._file_meta()
         fields = fields_from_specs(field_specs)
         return write_layer_to_gpkg(self.gpkg_path, layer_name, fields, wkb_type,
                                    rows, self.transform_context)

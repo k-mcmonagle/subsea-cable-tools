@@ -18,6 +18,7 @@ import dataclasses
 import logging
 import math
 import os
+import sqlite3
 from typing import Dict, List, Optional
 
 from ..project_lifecycle import project_teardown_slots
@@ -72,6 +73,7 @@ from ..plotkit.widgets import StayOpenMenu
 from ..plugin_log import log_debug, log_exception, log_info, log_warning
 from ..schema_guard import NewerVersionError
 from ..qgis_compat import (
+    DIALOG_ACCEPTED,
     DISTANCE_METERS,
     GEOMETRY_LINE,
     MESSAGE_BOX_NO,
@@ -82,6 +84,7 @@ from ..qgis_compat import (
     WINDOW_HINT_MIN_MAX,
     WINDOW_HINT_TITLE,
     WINDOW_TYPE_WINDOW,
+    qt_exec,
 )
 from ..workbench import project_layers as wb_project_layers
 from ..workbench import store as wb_store_module
@@ -197,6 +200,10 @@ def _remove_canvas_item(item) -> None:
             pass
 
 
+class _LegacyPlanFile(ValueError):
+    """The installed editor needs a working copy before editing this file."""
+
+
 class BurialPlannerDock(QDockWidget):
     def __init__(self, iface, parent=None):
         super().__init__("Burial Planner (beta)", parent)
@@ -246,9 +253,9 @@ class BurialPlannerDock(QDockWidget):
         # the same project selects that plan again.
         self._resume_selection = None
         # The plan file that last failed to open (warned about once), and
-        # whether it failed for being from a newer plugin version.
+        # whether to show its file-version guidance verbatim.
         self._store_error_path = ""
-        self._store_error_newer = False
+        self._store_version_error = False
         # GUI-thread stall diagnostics (stdlib faulthandler; see watchdog.py).
         self._watchdog = watchdog.StallWatchdog(parent=self)
 
@@ -262,7 +269,7 @@ class BurialPlannerDock(QDockWidget):
         if error and os.path.isfile(path):
             self._store_error_path = _path_key(path)
             QMessageBox.warning(None, "Burial Planner",
-                                error if self._store_error_newer else
+                                error if self._store_version_error else
                                 "Could not open or migrate the Burial Planner "
                                 f"GeoPackage.\n{error}\n\nUse Plan file → Open "
                                 "existing plans to locate the original file.")
@@ -375,6 +382,7 @@ class BurialPlannerDock(QDockWidget):
             "the profile after configuring bathymetry.")
         self.ground_toggle = view_menu.addAction("Ground model (below seabed)")
         self.ground_toggle.setCheckable(True)
+        view_menu.addAction("Profile guides…", self.edit_profile_guides)
         self.navigator_toggle = view_menu.addAction("Full-route navigator")
         self.navigator_toggle.setCheckable(True)
         self.navigator_toggle.setToolTip("Drag the visible window or its edges to pan or zoom the profiles.")
@@ -526,6 +534,14 @@ class BurialPlannerDock(QDockWidget):
         self.model.vesselsChanged.connect(self._clear_footprint_cache)
         self.model.eventsChanged.connect(self._refresh_profile_events)
         self.model.sectionsChanged.connect(self._refresh_profile_sections)
+        self._guide_profile = None
+        self._guides_soon = ui_helpers.coalesced(self, self._refresh_depth_guides)
+        self.model.planChanged.connect(self._guides_soon)
+        self.model.basChanged.connect(self._guides_soon)
+        self.bas_tab.previewChanged.connect(self._guides_soon)
+        slope_limits_soon = ui_helpers.coalesced(self, self._refresh_slope_limits)
+        for signal in (self.model.planChanged, self.model.sectionsChanged, self.model.toolsChanged):
+            signal.connect(slope_limits_soon)
         # Overlays follow the persisted analysis, the hazard register and
         # criterion names (the Insufficient Information filter lists them).
         overlays_soon = ui_helpers.coalesced(self, self._refresh_profile_overlays)
@@ -554,19 +570,21 @@ class BurialPlannerDock(QDockWidget):
     def _open_store_with_recovery(self, path: str,
                                   create_if_missing: bool = False):
         """Open the project store without silently replacing lost plans."""
-        self._store_error_newer = False
+        self._store_version_error = False
         try:
-            store = BurialStore(path)
-            if not create_if_missing and not store.exists():
+            if os.path.isfile(path):
+                store = self._open_existing_store(path)
+            elif not create_if_missing:
                 raise ValueError(
                     "The saved plan file is missing or is not a recognised "
                     "Burial Planner GeoPackage.")
-            store.migrate()
+            else:
+                store = BurialStore(path)
+                store.migrate()
             return store, path, None
-        except NewerVersionError as exc:
-            # The file is there and fine, just newer: never swap another
-            # plan file into the (shared) project in its place.
-            self._store_error_newer = True
+        except (NewerVersionError, _LegacyPlanFile) as exc:
+            # Retain the original shared project link until the user explicitly switches.
+            self._store_version_error = True
             return DetachedStore(path), path, str(exc)
         except Exception as first_error:
             # A missing saved file stays disconnected until Open existing.
@@ -574,7 +592,7 @@ class BurialPlannerDock(QDockWidget):
             return DetachedStore(path), path, str(first_error)
 
     @staticmethod
-    def _open_existing_store(path: str):
+    def _open_existing_store(path: str, choose_legacy_copy=None):
         """Validate before migration so arbitrary GeoPackages stay untouched."""
         store = BurialStore(path)
         if not store.exists():
@@ -582,11 +600,18 @@ class BurialPlannerDock(QDockWidget):
                 "This file does not contain a Burial Planner plan registry. "
                 "Choose the GeoPackage originally selected in the Burial "
                 "Planner, not an exported sections/events layer file.")
+        version = store.file_version()
+        if version < schema.SHARED_SCHEMA_VERSION:
+            if choose_legacy_copy is None:
+                raise _LegacyPlanFile(
+                    f"{os.path.basename(path)} uses schema {version}. Choose Plan file → Open existing plans "
+                    "and select it to make an editable schema 13 working copy. The original stays available "
+                    "to its current editors.")
+            return choose_legacy_copy(store, version)
         store.migrate()
         return store
 
-    def _switch_store(self, store: BurialStore, path: str) -> bool:
-        """Switch the plan list to an already validated store."""
+    def _can_switch_store(self) -> bool:
         if self._analysis_running():
             QMessageBox.warning(
                 self, "Burial Planner",
@@ -599,10 +624,18 @@ class BurialPlannerDock(QDockWidget):
                 "Installation path generation is still running. Stop it "
                 "and wait for it to finish before changing the plan file.")
             return False
+        return True
+
+    def _switch_store(self, store: BurialStore, path: str, *, copy_layers=()) -> bool:
+        """Switch the plan list to an already validated store."""
+        if not self._can_switch_store():
+            return False
         from ..project_storage import repair_project_layers, stored_project_path
         project = QgsProject.instance()
         previous = stored_project_path(project, "burial_gpkg") or self.store.gpkg_path
         selected = self.model.plan_id
+        if copy_layers:
+            map_layers.follow_working_copy(copy_layers, path)
         self._cancel_profile_refresh(silent=True)
         # Close the plan before the swap: a pending debounced layer write
         # lands in the file it belongs to.
@@ -712,8 +745,6 @@ class BurialPlannerDock(QDockWidget):
         self.plan_combo = QComboBox()
         self.plan_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.plan_combo.setMinimumWidth(90)
-        self.plan_combo.setPlaceholderText(
-            "No plans in this file — use Plan file… to open an existing file")
         self.plan_combo.currentIndexChanged.connect(self._plan_chosen)
         strip.addWidget(self.plan_combo, 1)
         # One compact menu instead of four buttons so the strip fits a
@@ -735,8 +766,12 @@ class BurialPlannerDock(QDockWidget):
         self.gpkg_button = QPushButton("Plan file…")
         self.gpkg_button.setToolTip(self.store.gpkg_path)
         file_menu = QMenu(self.gpkg_button)
+        self.file_format_action = file_menu.addAction("")
+        self.file_format_action.setEnabled(False)
+        file_menu.aboutToShow.connect(self._show_file_format)
         file_menu.addAction("Open existing plans…", self._pick_gpkg)
         file_menu.addAction("Create new plan file…", self._new_gpkg)
+        file_menu.addAction("Save upgraded working copy…", lambda: self.ensure_extended_file("Named section notes and tool slope limits", explicit=True))
         file_menu.addSeparator()
         file_menu.addAction("Check / recover GeoPackages…", self._check_geopackages)
         self.gpkg_button.setMenu(file_menu)
@@ -779,7 +814,9 @@ class BurialPlannerDock(QDockWidget):
                 placeholder = ("Plan file unavailable — Plan file… → Open existing plans"
                                if project_gpkg_path() else
                                "No plan file open — choose New from the Plan menu or open a plan file")
-            self.plan_combo.setPlaceholderText(placeholder)
+            if hasattr(self.plan_combo, "setPlaceholderText"):
+                self.plan_combo.setPlaceholderText(placeholder)
+            self.plan_combo.setToolTip(placeholder if index < 0 else self.plan_combo.currentText())
         finally:
             self._loading = False
         self._plan_selected()
@@ -1009,6 +1046,79 @@ class BurialPlannerDock(QDockWidget):
         dialog = GeoPackageHealthDialog(self.store.gpkg_path, self)
         dialog.exec()
 
+    def _show_file_format(self):
+        self.file_format_action.setVisible(self.store_ready)
+        if self.store_ready:
+            try:
+                version = self.store.file_version()
+                self.file_format_action.setText(f"Current plan file · schema {version}")
+                self.file_format_action.setToolTip("")
+            except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+                self.file_format_action.setText("Current file format unavailable")
+                self.file_format_action.setToolTip(str(exc))
+
+    def ensure_extended_file(self, feature, *, explicit=False) -> bool:
+        """Open an independent checked copy before using fields an older writer can erase."""
+        from ..project_storage import choose_new_gpkg
+        if not self.store_ready:
+            return False
+        source = self.store
+        try:
+            already_extended = source.supports_extended_fields()
+            if already_extended and not explicit:
+                return True
+        except Exception as exc:
+            QMessageBox.warning(self, "Burial Planner", str(exc))
+            return False
+        if not self._can_switch_store():
+            return False
+        question = (f"Create a separate schema 14 working copy of all plans in {os.path.basename(source.gpkg_path)}? "
+                    if already_extended else f"{feature} requires schema 14. Create a separate working copy of all "
+                    f"plans in {os.path.basename(source.gpkg_path)}? Your schema 13 original stays available to earlier editors.")
+        question += ("\n\nThis QGIS project will use the copy. Later edits in the two files are independent. "
+                     "Use Project → Save As to keep a separate project for the original. "
+                     "Everyone editing the copy needs a plugin that supports schema 14.")
+        if QMessageBox.question(self, "Save upgraded working copy", question,
+                                MESSAGE_BOX_YES | MESSAGE_BOX_NO, MESSAGE_BOX_NO) != MESSAGE_BOX_YES:
+            return False
+        suggested = os.path.splitext(source.gpkg_path)[0] + "_schema14.gpkg"
+        path = choose_new_gpkg(self, "Save upgraded Burial Planner working copy", suggested)
+        if not path or self.store is not source or not self._confirm_leave_plan():
+            return False
+        layers = map_layers.working_copy_layers(QgsProject.instance(), source.gpkg_path)
+        for layer in layers:
+            if layer.isEditable():
+                QMessageBox.information(self, "Save upgraded working copy",
+                                        f"Finish the map layer edits to {layer.name()} before making the working copy.")
+                return False
+        try:
+            if not self.model.flush_layer_refresh(ensure=False, keep_on_failure=True):
+                return False
+            copied = source.create_working_copy(path)
+            layers = map_layers.working_copy_layers(QgsProject.instance(), source.gpkg_path)
+            return self._switch_store(copied, path, copy_layers=layers)
+        except Exception as exc:
+            QMessageBox.warning(self, "Save upgraded working copy", f"Could not open the upgraded working copy.\n{exc}")
+            return False
+
+    def _choose_legacy_copy(self, source, version):
+        from ..project_storage import choose_new_gpkg
+        if not self._can_switch_store():
+            return None
+        message = (f"{os.path.basename(source.gpkg_path)} uses schema {version}. Create a separate schema 13 "
+                   "working copy? Earlier editors can keep using the original. Later edits to the two files "
+                   "are independent. Use Project → Save As to keep the original QGIS project link.")
+        if QMessageBox.question(self, "Open older burial plans", message,
+                                MESSAGE_BOX_YES | MESSAGE_BOX_NO, MESSAGE_BOX_NO) != MESSAGE_BOX_YES:
+            return None
+        path = choose_new_gpkg(self, "Save schema 13 working copy", os.path.splitext(source.gpkg_path)[0] + "_schema13.gpkg")
+        if not path:
+            return None
+        for layer in map_layers.working_copy_layers(QgsProject.instance(), source.gpkg_path):
+            if layer.isEditable():
+                raise ValueError(f"Finish the map layer edits to {layer.name()} before making the working copy.")
+        return source.create_working_copy(path, extended=False)
+
     def _pick_gpkg(self) -> None:
         """Open the plan registry contained in an existing GeoPackage."""
         start = (self.store.gpkg_path if os.path.exists(self.store.gpkg_path)
@@ -1019,12 +1129,14 @@ class BurialPlannerDock(QDockWidget):
         if not path or not self._confirm_leave_plan():
             return
         try:
-            store = self._open_existing_store(path)
+            store = self._open_existing_store(path, self._choose_legacy_copy)
+            if store is not None:
+                layers = map_layers.working_copy_layers(QgsProject.instance(), path) if path != store.gpkg_path else ()
+                self._switch_store(store, store.gpkg_path, copy_layers=layers)
         except Exception as exc:
             QMessageBox.warning(self, "Burial Planner",
                                 f"Could not open this plan file:\n{exc}")
             return
-        self._switch_store(store, path)
 
     def _new_gpkg(self) -> bool:
         """Create a fresh registry without overwriting an existing file."""
@@ -1378,6 +1490,61 @@ class BurialPlannerDock(QDockWidget):
             self.builder_tab.analysis_finished("Generation could not be saved.")
 
     # -- profile pane ---------------------------------------------------------
+    def edit_profile_guides(self):
+        if not self.model.plan:
+            return
+        from .profile_guides_ui import ProfileGuidesDialog
+        header = dict(self.model.plan)
+        _rows, columns, _draft = self.bas_tab.profile_rows()
+        dialog = ProfileGuidesDialog(self.model.profile_guides(), columns, self)
+        if qt_exec(dialog) == DIALOG_ACCEPTED and header.get("plan_id") == self.model.plan_id:
+            self.model.update_gen_params({"profile_guides": dialog.settings()}, reason="Profile display guides",
+                                         stale=False, expected_header=header)
+
+    def _refresh_depth_guides(self):
+        from .profile_guides import DEPTH_LABELS, prediction_runs
+
+        settings = self.model.profile_guides()
+        panels = {"ground": {}, "long": {}}
+        notices = {"ground": [], "long": []}
+        rows, columns, draft = [], [], False
+        if any((settings.get(key) or {}).get(panel) for key in ("burial", "cover") for panel in panels):
+            rows, columns, draft = self.bas_tab.profile_rows()
+        keys = {c["key"] for c in columns}
+        scope = self.model._scope_bounds()
+        for key in ("burial", "cover"):
+            mapping = settings.get(key) or {}
+            visible = [panel for panel in panels if mapping.get(panel)]
+            if not visible:
+                continue
+            if any(key_ not in keys for key_ in (mapping.get("value"), mapping.get("maximum")) if key_):
+                runs, issue = [], "mapped column missing"
+            else:
+                runs, issue = prediction_runs(rows, mapping, scope if scope[1] > scope[0] else None)
+            for panel in visible:
+                panels[panel][key] = runs
+                if draft and "BAS draft" not in notices[panel]:
+                    notices[panel].append("BAS draft")
+                if issue:
+                    notices[panel].append(f"{DEPTH_LABELS[key]} omitted: {issue}")
+        if settings.get("target", {}).get("long"):
+            panels["long"]["target"] = [(a, b, d, d) for a, b, d in self.model.target_runs() if d is not None and d > 0]
+        ground = self.ground_tab.plot
+        previous_max = ground.guides.maximum
+        ground.guides.set_runs(panels["ground"], notices=notices["ground"])
+        if ground.guides.maximum != previous_max:
+            ground._fit_depth()
+        profile = self._guide_profile
+        if profile is None and any(panels["long"].values()):
+            notices["long"].append("A current bathymetry profile is required")
+        self.profile.guides.set_runs(panels["long"] if profile else {}, profile, notices["long"])
+
+    def _refresh_slope_limits(self):
+        from .profile_guides import slope_runs
+        settings = self.model.profile_guides()
+        source = {"tool": "Tool configuration", "manual": "Manual"}.get(settings.get("slope_mode"), "")
+        self.profile.set_slope_limits(slope_runs(settings, self.model.plan, self.model.sections, self.model.tools), source)
+
     def _refresh_profile(self) -> None:
         """Show the persisted plan profile; sample only when none exists.
 
@@ -1387,6 +1554,8 @@ class BurialPlannerDock(QDockWidget):
         automatic first build for a plan that has never been sampled.
         """
         plan = self.model.plan
+        self._guide_profile = None
+        self._guides_soon()
         self._cancel_profile_refresh(silent=True)
         self._profile_generation += 1
         self._refresh_cable_type_bar(self.cable_type_toggle.isChecked())
@@ -1457,6 +1626,8 @@ class BurialPlannerDock(QDockWidget):
         reasons = list(reasons or [])
         if stale and not reasons:
             reasons = ["the inputs changed since sampling"]
+        self._guide_profile = None if reasons else profile
+        self._guides_soon()
         if reasons:
             text = ("Out of date — " + "; ".join(reasons)
                     + ". Rebuild on the Bathymetry Profile tab. " + text)
@@ -2734,7 +2905,7 @@ class BurialPlannerDock(QDockWidget):
                 if error and os.path.isfile(error_path) and _path_key(error_path) != self._store_error_path:
                     QMessageBox.warning(
                         self, "Burial Planner",
-                        error if self._store_error_newer else
+                        error if self._store_version_error else
                         "Could not reopen the saved plan file. Use Plan file "
                         f"→ Open existing plans to locate it.\n\n{error}")
                 self._store_error_path = _path_key(error_path) if error else ""

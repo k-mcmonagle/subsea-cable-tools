@@ -10,6 +10,8 @@ The full definitions, assumptions and accuracy are in the [KP method statement](
 - **Grid option:** **Subsea Cable Tools ▸ KP settings…** changes the plugin-wide distance mode to grid (Cartesian) distances in one projected CRS: the one selected, else the route's own projected CRS, else the project CRS, else the UTM zone at the route start. Between vertices the route is then straight in that grid. Grid KP is only valid inside the grid's area of use; tools warn when a route leaves it. Burial plans retain their own KP mode so that a global settings change does not renumber an existing plan.
 - **Geometry and CRS:** The tools transform inputs with different CRSs where supported; **Translate KP Between RPLs (Points)** requires matching layer CRSs. A CRS assignment or transformation error can affect every derived KP. Routes crossing ±180° are refused.
 
+The KP Mouse Tool measures a right-click at its map position. **Copy KP info with coordinates** offers the cursor, the nearest point on the route, or both. Each pair is WGS84 latitude and longitude. Degrees and decimal minutes uses four decimal places, including leading zeroes and a carry to the next degree when minutes round to 60.
+
 ## Depth sources
 
 - Source settings specify depth or elevation, metres or feet, an optional datum label, sampling mode and an optional native cell size. Values are normalised to metres and positive-down depth. Automatic vertical-convention detection is a convenience; set the convention explicitly for near-zero or mixed-sign data. A datum label records provenance but does **not** transform vertical datums. Check that overlapping surveys use compatible datums.

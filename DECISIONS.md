@@ -640,6 +640,28 @@ Assessment behaviour untouched (test_rules_engine / test_rules_inputs). The inte
 - **Installation Paths stay single-tool**: they use the default tool's
   turning radius; a plan with other tool types asks for confirmation first.
 
+## Proposed post-lay operations with repeat or reverse passes
+
+The existing plan describes one installation pass. Its event pairing, locks,
+skip handling, section references and coverage totals rely on a single travel
+direction and non-overlapping sections. Keep that representation for existing files.
+
+For a future inspection or jet-trenching workflow, give each operation pass
+a stable ID, sequence, activity, route revision, direction and tool/configuration.
+Store travel-from and travel-to KPs with the pass. Use their low and high KPs
+for spatial lookup. A skip belongs to a particular pass. Two passes may cover
+the same KP, including in opposite directions. Take the union of covered
+ranges for unique route coverage and sum pass lengths for tool travel or effort.
+Profiles, notes, exports and change records should identify the pass wherever
+a KP can have several results. A pass selector will also prevent an edit to one
+pass from moving another pass's boundary.
+
+Before adopting that model, round-trip an existing plan as a single pass and
+compare its events, section IDs, references, locks, lengths, exports and undo
+history. Exercise reverse passes, partial overlaps, repeated passes, skipped
+areas treated on a later pass and interrupted/resumed work. This is a design
+proposal. The current planner continues to use its single-pass model.
+
 ## One KP definition; RPL-referenced plans
 
 - **KP is measured, never read from the RPL.** Every tool measures KP as
@@ -1140,6 +1162,8 @@ Assessment behaviour untouched (test_rules_engine / test_rules_inputs). The inte
   rewritten silently.
 
 ## Files from a newer plugin version (October 2026)
+
+**Burial Planner handoff (December 2026).** New files and existing schema 13 files use the schema 13 section layout. A schema 13 editor already open at the time of an in-place upgrade can still replace section rows and clear newer fields. The earlier tool configuration dialog also drops slope limits it does not recognise. Keep named notes and per-tool slope limits in a separately named schema 14 GeoPackage. Take a SQLite snapshot of committed work, upgrade and check it before publishing the new filename, and keep the source available for handoff. A project using the copy follows its own plan layers. Two copies have separate edit histories.
 
 - **A file stamped with a newer schema is refused, untouched.** A team can
   share one project while its members run different plugin versions. Before

@@ -1056,7 +1056,7 @@ class ExcludedSectionsDialog(QDialog):
 
         headers = ["start_kp", "end_kp", "length_km", "status",
                    "dominant_criterion", "triggered_by"]
-        with open(path, "w", encoding="utf-8", newline="") as handle:
+        with open(path, "w", encoding="utf-8-sig", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(headers)
             for verdict in self.verdicts:
@@ -1833,7 +1833,7 @@ class RulesTab(QWidget):
 
         headers = [c.lower().replace(" (km)", "_km").replace(" ", "_")
                    for c in columns]
-        with open(path, "w", encoding="utf-8", newline="") as handle:
+        with open(path, "w", encoding="utf-8-sig", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(headers)
             writer.writerows(rows)

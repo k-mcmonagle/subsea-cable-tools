@@ -505,14 +505,17 @@ def build_report_html(plan: Dict,
         parts.append("<p class='muted'>No installation path has been generated.</p>")
 
     # -- sections -------------------------------------------------------------
+    from . import section_notes
+    custom_columns = section_notes.note_columns(plan)
     parts.append("<h2>Sections</h2>")
     section_refs = schema.section_refs(
         sections, int(plan.get("direction") or 1), method)
     parts.append(f"<p class='muted'>{_esc(schema.section_ref_legend(method, sections))}"
                  "</p>")
     section_rows = []
-    for section in sections:
+    for section in schema.ordered_sections(sections, plan.get("direction") or 1):
         kind = section.get("kind") or ""
+        custom = section_notes.values(section)
         section_rows.append((
             _esc(section_refs.get(str(section.get("section_id") or ""), "")),
             f"<span class='kind-{_esc(kind)}'>"
@@ -528,10 +531,11 @@ def build_report_html(plan: Dict,
                 if kind == schema.SECTION_SKIP else ""),
             _esc(section_reason_text(section)),
             _esc(section.get("notes")),
+            *(_esc(section_notes.cell_text(custom.get(name))).replace("\n", "<br>") for name in custom_columns),
         ))
     parts.append(_table(("ID", "Kind", "Start KP", "End KP", "Length (km)",
                          "State", "Conclusion", "Confidence", "Tool",
-                         "Skip handling", "Reasons", "Notes"),
+                         "Skip handling", "Reasons", "Notes", *custom_columns),
                         section_rows, raw=True))
 
     # -- events ---------------------------------------------------------------

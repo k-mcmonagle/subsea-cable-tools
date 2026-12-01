@@ -1390,7 +1390,7 @@ class RiskTab(QWidget):
         if not path:
             return
         try:
-            with open(path, "w", encoding="utf-8", newline="") as handle:
+            with open(path, "w", encoding="utf-8-sig", newline="") as handle:
                 handle.write(self.model.export_hazards_csv())
         except OSError as exc:
             QMessageBox.warning(self, "Burial Planner",

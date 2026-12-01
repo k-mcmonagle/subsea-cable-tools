@@ -584,10 +584,12 @@ class KPMouseMapTool(QgsMapTool):
         # Right click now opens context menu with placement options
         if event.button() == Qt.MouseButton.RightButton:
             click_point = self.toMapCoordinates(event.pos())
+            hit = self._locate(click_point)
             menu = QMenu(self.canvas)
 
             act_place = menu.addAction("Place Point")
             act_place_kp = menu.addAction("Place Point at Nearest KP")
+            act_place_kp.setEnabled(hit is not None)
             # Add range ring placement option if range/bearing is active
             if self.range_bearing_origin is not None and self.last_mouse_point is not None:
                 act_place_ring = menu.addAction("Place Range Ring")
@@ -602,11 +604,17 @@ class KPMouseMapTool(QgsMapTool):
             else:
                 act_sample_depth = None
                 act_profile = None
-            # Optional: keep original copy behaviour
-            if self.last_mouse_point is not None and self.last_chainage is not None:
-                act_copy = menu.addAction("Copy KP Info to Clipboard")
-            else:
-                act_copy = None
+            copy_actions = {}
+            if hit is not None:
+                default = "Copy KP info with cursor coordinates" if self.copyIncludeLatLon else "Copy KP info"
+                copy_actions[menu.addAction(default)] = ("cursor",) if self.copyIncludeLatLon else ()
+                copy_menu = menu.addMenu("Copy KP info with coordinates")
+                for label, positions in (
+                    ("With cursor coordinates", ("cursor",)),
+                    ("With nearest route KP coordinates", ("route",)),
+                    ("With both coordinate pairs", ("cursor", "route")),
+                ):
+                    copy_actions[copy_menu.addAction(label)] = positions
 
             # Go to KP...
             if self.features_geoms and self.total_length_meters and self.total_length_meters > 0:
@@ -626,10 +634,9 @@ class KPMouseMapTool(QgsMapTool):
                 return
 
             if chosen == act_place:
-                self._place_point(click_point, snapped_to_kp=False)
+                self._place_point(click_point, snapped_to_kp=False, hit=hit)
             elif chosen == act_place_kp:
-                target_point = self.last_closest_point or click_point
-                self._place_point(target_point, snapped_to_kp=True)
+                self._place_point(hit.snapped_xy, snapped_to_kp=True, hit=hit)
             elif act_place_ring and chosen == act_place_ring:
                 self._place_range_ring()
             elif act_sample_depth and chosen == act_sample_depth:
@@ -638,8 +645,8 @@ class KPMouseMapTool(QgsMapTool):
                 self._toggle_profile_window()
             elif act_goto_kp and chosen == act_goto_kp:
                 self._show_go_to_kp_dialog()
-            elif act_copy and chosen == act_copy:
-                self._copy_kp_to_clipboard()
+            elif chosen in copy_actions:
+                self._copy_kp_to_clipboard(click_point, hit, copy_actions[chosen])
             elif chosen == act_translate:
                 self._show_kp_translation(click_point)
 
@@ -771,36 +778,25 @@ class KPMouseMapTool(QgsMapTool):
             return None
         return self._route.point_at_kp(float(kp_km), clamp=True)
 
-    def _copy_kp_to_clipboard(self):
-        """Copy KP info to clipboard using user-configured content."""
-        if self.last_mouse_point is None or self.last_chainage is None:
-            return
+    def _copy_kp_to_clipboard(self, click_point, hit, positions):
+        """Use the route hit and map position captured by the same right-click."""
         try:
-            parts = []
-            parts.append(f"KP {self.last_chainage:.3f}")
-
-            # rKP (compute even if showReverseKP isn't enabled)
-            if self.copyIncludeRKP and self.total_length_meters and self.last_chainage is not None:
-                rkp_val = self.last_reverse_chainage
-                if rkp_val is None:
-                    rkp_val = self._end_kp() - float(self.last_chainage)
-                parts.append(f"rKP {float(rkp_val):.3f}")
-
-            # DCC
-            if self.copyIncludeDCC and self.last_distance is not None:
-                parts.append(f"DCC {self.last_distance:.2f} {self.measurementUnit}")
-
-            # Lat/Lon
-            if self.copyIncludeLatLon:
-                wgs84_point = self._to_wgs84(self.last_mouse_point)
-                lat = float(wgs84_point.y())
-                lon = float(wgs84_point.x())
-                parts.append(self._format_lat_lon(lat, lon, self.copyLatLonFormat, self.copyLatLonStyle))
+            parts = [f"KP {hit.kp_km:.3f}"]
+            if self.copyIncludeRKP:
+                parts.append(f"rKP {self._end_kp() - hit.kp_km:.3f}")
+            if self.copyIncludeDCC:
+                parts.append(f"DCC {self._convert_distance(hit.dcc_m):.2f} {self.measurementUnit}")
+            for source in positions:
+                point = self._to_wgs84(click_point if source == "cursor" else hit.snapped_xy)
+                pair = self._format_lat_lon(point.y(), point.x(), self.copyLatLonFormat, self.copyLatLonStyle)
+                if len(positions) > 1:
+                    pair = ("Cursor: " if source == "cursor" else "Route KP: ") + pair
+                parts.append(pair)
 
             clipboard_text = "\n".join(parts)
             QApplication.clipboard().setText(clipboard_text)
 
-            extras = self.copyIncludeRKP or self.copyIncludeDCC or self.copyIncludeLatLon
+            extras = self.copyIncludeRKP or self.copyIncludeDCC or positions
             feedback = "KP info copied to clipboard" if extras else "KP copied to clipboard"
             QToolTip.showText(QCursor.pos(), feedback, self.canvas)
             self.iface.mainWindow().statusBar().showMessage(feedback, 2000)
@@ -858,15 +854,14 @@ class KPMouseMapTool(QgsMapTool):
         v = abs(float(value))
         deg = int(v)
         minutes = (v - deg) * 60.0
-        # Round to 3 decimals of minutes, with carry
-        minutes = round(minutes, 3)
+        minutes = round(minutes, 4)
         if minutes >= 60.0:
             deg += 1
             minutes = 0.0
 
         if is_lat:
-            return f"{deg:02d}°{minutes:06.3f}'{hemi}"
-        return f"{deg:03d}°{minutes:06.3f}'{hemi}"
+            return f"{deg:02d}°{minutes:07.4f}'{hemi}"
+        return f"{deg:03d}°{minutes:07.4f}'{hemi}"
 
     def _format_dms(self, value: float, is_lat: bool) -> str:
         """Degrees + minutes + seconds, with hemisphere suffix (N/S/E/W)."""
@@ -928,10 +923,10 @@ class KPMouseMapTool(QgsMapTool):
         project.addMapLayer(layer)
         return layer
 
-    def _place_point(self, point_xy: QgsPointXY, snapped_to_kp: bool):
+    def _place_point(self, point_xy: QgsPointXY, snapped_to_kp: bool, hit=None):
         """Add a point feature at the given map coordinate.
 
-        Always records KP / rKP / DCC / lat / lon using the most recent mouse-calculated values.
+        Records KP / rKP / DCC from the click's route hit.
         snapped_to_kp indicates whether the geometry itself has been snapped to the nearest point
         on the reference line (so DCC is forced to 0.0) or is the original click position (DCC
         reflects perpendicular distance like the tooltip).
@@ -947,15 +942,11 @@ class KPMouseMapTool(QgsMapTool):
             kp_val = None
             rkp_val = None
             dcc_val = None
-            if self.last_chainage is not None:
-                kp_val = float(self.last_chainage)
+            if hit is not None:
+                kp_val = float(hit.kp_km)
                 if self.total_length_meters:
                     rkp_val = self._end_kp() - kp_val
-                # DCC: 0 if snapped (nearest KP), else last perpendicular distance
-                if snapped_to_kp:
-                    dcc_val = 0.0
-                else:
-                    dcc_val = self.last_distance if self.last_distance is not None else None
+                dcc_val = 0.0 if snapped_to_kp else self._convert_distance(hit.dcc_m)
 
             name_val = "Point" if kp_val is None else f"KP {kp_val:.3f}"
 
@@ -1801,7 +1792,9 @@ class KPConfigDialog(QDialog):
         self.copy_dcc_checkbox.setChecked(bool(copy_include_dcc))
         layout.addWidget(self.copy_dcc_checkbox)
 
-        self.copy_latlon_checkbox = QCheckBox("Include Lat/Lon")
+        self.copy_latlon_checkbox = QCheckBox("Include cursor coordinates in the default KP copy")
+        self.copy_latlon_checkbox.setToolTip(
+            "The menu also offers cursor, nearest route KP, or both in WGS84 using the format below.")
         self.copy_latlon_checkbox.setChecked(bool(copy_include_latlon))
         layout.addWidget(self.copy_latlon_checkbox)
 
@@ -1809,7 +1802,7 @@ class KPConfigDialog(QDialog):
         self.copy_latlon_format_combo = QComboBox()
         self.copy_latlon_format_combo.addItem("DD (decimal degrees)", "DD")
         self.copy_latlon_format_combo.addItem("DD (decimal degrees + N/S/E/W)", "DD_HEM")
-        self.copy_latlon_format_combo.addItem("DDM (degrees decimal minutes)", "DDM")
+        self.copy_latlon_format_combo.addItem("DDM (degrees and decimal minutes, 4 places)", "DDM")
         self.copy_latlon_format_combo.addItem("DMS (degrees minutes seconds)", "DMS")
         layout.addWidget(self.copy_latlon_format_label)
         layout.addWidget(self.copy_latlon_format_combo)
@@ -1860,11 +1853,9 @@ class KPConfigDialog(QDialog):
         self.layer_combo.currentIndexChanged.connect(self.update_metrics)
         self.layer_combo.currentIndexChanged.connect(self._update_start_kp)
         self.depth_checkbox.toggled.connect(self.update_depth_ui)
-        self.copy_latlon_checkbox.toggled.connect(self.update_copy_ui)
         self.update_metrics()
         self._update_start_kp(initial=True)
         self.update_depth_ui()
-        self.update_copy_ui()
 
         # Restore Lat/Lon format selection
         if copy_latlon_format:
@@ -1980,13 +1971,6 @@ class KPConfigDialog(QDialog):
         self.depth_layers_label.setEnabled(enabled)
         self.depth_table.setEnabled(enabled)
         self.profile_hint_label.setEnabled(enabled)
-
-    def update_copy_ui(self):
-        enabled = self.copy_latlon_checkbox.isChecked()
-        self.copy_latlon_format_label.setEnabled(enabled)
-        self.copy_latlon_format_combo.setEnabled(enabled)
-        self.copy_latlon_style_label.setEnabled(enabled)
-        self.copy_latlon_style_combo.setEnabled(enabled)
 
     def _update_start_kp(self, *_args, initial=False):
         """Fill the start KP for the chosen layer: the value given (initially), else the

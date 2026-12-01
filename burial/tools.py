@@ -41,6 +41,9 @@ CONFIG_NUMERIC_FIELDS: List[Tuple[str, str]] = [
     ("min_turn_radius_m", "Min turning radius (m)"),
     ("max_burial_depth_m", "Max burial depth (m)"),
     ("max_water_depth_m", "Max water depth (m)"),
+    ("max_upslope_deg", "Max uphill pitch (°)"),
+    ("max_downslope_deg", "Max downhill pitch (°)"),
+    ("max_cross_tilt_deg", "Max cross tilt (°)"),
 ]
 
 
@@ -61,6 +64,11 @@ def new_config(label: str = "") -> Dict:
     """A blank configuration with a stable id (survives relabelling)."""
     return {"config_id": schema.new_id(), "label": label, "mode": "",
             "notes": "", "source_ref": ""}
+
+
+def has_slope_limits(rows) -> bool:
+    return any(c.get(key) not in (None, "") for row in rows for c in parse_configs(row)
+               for key in ("max_upslope_deg", "max_downslope_deg", "max_cross_tilt_deg"))
 
 
 def config_by_id(tool: Optional[Dict], config_id: str) -> Optional[Dict]:

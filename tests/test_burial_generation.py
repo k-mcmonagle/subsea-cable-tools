@@ -487,7 +487,7 @@ def _event(eid, kp, etype):
 
 def test_overlap_carry_over() -> bool:
     """carry_by_overlap: a moved boundary keeps the adjacent sections'
-    curated columns; an ambiguous (merged) range stays fresh."""
+    curated columns. A merge carries notes, leaving an ambiguous assessment blank."""
     def build(events, previous=None, overlap=True):
         return gen.build_sections(events, _params(), [], [], [], [], [], {},
                                   previous_sections=previous,
@@ -523,11 +523,11 @@ def test_overlap_carry_over() -> bool:
               for s in build(moved, previous, overlap=False)}
     ok = ok and strict[("burial", 2.0, 5.1)]["notes"] == ""
     # Removing the b/c pair merges the burials: two same-kind overlaps are
-    # ambiguous, so the merged section stays fresh.
+    # ambiguous for engineering conclusions, but all comments remain available.
     merged_events = [events[0], events[3]]
     merged = {(s["kind"], round(s["start_kp"], 3), round(s["end_kp"], 3)): s
               for s in build(merged_events, previous)}
-    ok = ok and merged[("burial", 2.0, 9.0)]["notes"] == ""
+    ok = ok and merged[("burial", 2.0, 9.0)]["notes"] == "curated note; skip note"
     ok = ok and merged[("burial", 2.0, 9.0)]["conclusion"] == ""
     return _result("overlap carry keeps assessments across boundary moves", ok)
 

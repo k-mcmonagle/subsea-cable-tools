@@ -66,7 +66,12 @@ class ProfileLayoutTests(unittest.TestCase):
                 d.ground_toggle.trigger()
             # Showing a splitter child posts layout requests through the
             # profile, the outer splitter and the dock on successive turns.
-            QTest.qWait(50)
+            for _ in range(30):
+                QApplication.processEvents()
+                if mode != "stacked" or all(pane.height() >= pane.minimumSizeHint().height()
+                                            for pane in (p._depth_pane, p._ground_pane)):
+                    break
+                QTest.qWait(10)
             self.assertEqual(p._depth_pane.isHidden(), mode == "ground")
             self.assertEqual(d.ground_tab.plot_box.isHidden(), mode != "bathy")
             self.assertEqual(p.ground_layout.indexOf(ground) >= 0, mode != "bathy")

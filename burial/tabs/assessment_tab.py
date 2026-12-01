@@ -586,7 +586,7 @@ class AssessmentTab(QWidget):
         if not path:
             return
         try:
-            with open(path, "w", newline="", encoding="utf-8") as handle:
+            with open(path, "w", newline="", encoding="utf-8-sig") as handle:
                 writer = csv.writer(handle)
                 writer.writerow(header)
                 writer.writerows(rows)

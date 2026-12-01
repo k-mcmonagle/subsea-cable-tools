@@ -216,8 +216,9 @@ def test_output_label_postprocessor_lifetime_and_name():
     assert output.renderer().classAttribute() == 'text_status'
     settings = output.labeling().settings()
     assert settings.autoWrapLength == 36
-    assert settings.format().size() == 9 and settings.format().buffer().enabled()
-    assert settings.format().buffer().size() == 0.6
+    text_format = settings.format()  # owns the buffer returned by the Qt6 bindings
+    assert text_format.size() == 9 and text_format.buffer().enabled()
+    assert text_format.buffer().size() == 0.6
     assert algorithm.groupId() == 'other_tools' and algorithm.displayName().endswith('(experimental)')
 
 

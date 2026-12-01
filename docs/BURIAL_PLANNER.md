@@ -1,0 +1,82 @@
+# Burial Planner
+
+## Plan Builder
+
+Events and sections open in installation order. For a decreasing-KP plan the first row covers the high-KP end of the route. The Start KP and End KP cells keep their low and high bounds. Use the Sections order selector to switch views. Drag column headers to rearrange them or right-click a header to choose visible columns. Use the boundary editing actions to change the actual plan.
+
+**Add note column…** adds a named text field to this plan. Edit it directly in the sections table. Named fields are included in the sections CSV and HTML plan report. The main Notes cell shows the latest adjustment alongside authored text. Hover for the full notes. Editing a note or replacing notes on several rows keeps each row’s automatic entries. Successive boundary moves share one summary in the table. The change log keeps each move.
+
+When inserting a skip or burial interval, the matching outer sections inherit their parent's notes. The inserted interval gets its own adjustment record. On a merge or removal, the surviving section carries the affected notes. Different entries in a named column are identified by their former KP ranges. A normal Generate carries curated fields for unchanged ranges. **Regenerate fresh** can clear section annotations and is recorded in the change log.
+
+Right-click a section and choose **History for this KP range…** for the changes affecting that stretch, including retired sections. In **Review & Export**, double-click a change for its before and after values, author, time and reason where recorded. Enter **KP 12.5** or **KP 12 to 14** in the change log filter to find a removed section even if there is no current row to select. Undo and rollback also appear in the log.
+
+## Sharing plans between plugin versions
+
+Open **Plan file…** to see the active file’s schema. New plan files use schema 13. Opening an existing schema 13 file keeps it in that format. Colleagues using the preceding schema 13 plugin can take turns editing the same GeoPackage, including ordinary notes, events and BAS rows. The updated plugin can show BAS predictions and manual slope limits on that shared file. Section merges performed by an older editor follow that editor’s note-handling rules.
+
+Named section note columns and slope limits stored on individual tool configurations need schema 14. The first time you use either on a shared file, the planner offers **Save upgraded working copy…**. It copies all committed plans, history and layers, including committed changes still in SQLite’s write-ahead log, and checks the copy before opening it. Cancelling continues on the shared file. The same command is available from **Plan file…**, including for files already at schema 14.
+
+The QGIS project now points at the copy. Use **Project → Save As** if colleagues still need the original project to open the schema 13 file. Edits to the two GeoPackages are independent. Agree which file holds the team’s current work. Everyone editing the schema 14 copy needs a compatible plugin. An earlier build with the file-version check will explain why it cannot open that copy.
+
+For files older than schema 13, **Open existing plans…** offers a checked schema 13 working copy and preserves the original. An interim development build upgraded schema 13 files in place on open. Update any installation of that build before using a shared schema 13 file. If a file has already been upgraded in place, close any older editor still connected. If someone saved after the upgrade, use **Check / recover GeoPackages…** to compare the working file and its checked pre-upgrade backup. A restored backup contains work up to the time it was made. When handing off a GeoPackage, close the first editor and let the transfer finish before the next person opens it.
+
+## Profile guides
+
+Open **Profile guides…** from the BAS tab or the profile **View** menu. Map the study's predicted burial or lowering and predicted cover columns separately. Choose a value in metres, a minimum and maximum in one cell (for example `1.2 to 1.8`), or separate minimum and maximum columns. Select the ground plot, the bathymetry long profile, or both for each quantity. The plan target has its own switches. The ground plot shows step depths and shaded bands, including previews of unapplied BAS edits. Apply or revert the BAS draft to keep or discard those values.
+
+The study's vertical reference matters. Depth of lowering commonly measures from a reference seabed to the top of the cable. Depth of cover is the thickness of material above the cable, which can differ at an open or partly backfilled trench. Confirm the cable reference point and seabed surface in the study. On the long profile the plugin adds each selected offset to sampled water depth. A cover line locates the cable only where that bathymetry represents the assumed top of cover. Blank, invalid and conflicting predictions leave gaps. The bathymetry overlay also breaks at missing data and survey boundaries. [Carbon Trust CBRA guidance](https://www.carbontrust.com/sites/default/files/documents/resource/public/cable-burial-risk-assessment-guidance.pdf#page=34) · [Example project cable plan](https://marine.gov.scot/sites/default/files/2705-rpt-01-01_revised_cable_plan_redacted.pdf#page=28)
+
+Slope limits start switched off. In **Profile guides…**, enter uphill pitch, downhill pitch and cross tilt in degrees for the plan scope, or use the configurations assigned to each burial section. Set those limits in **Burial Tools**. Uphill and downhill follow installation direction on the signed increasing-KP plot. An unconfigured tool or skip leaves a gap in tool limits. These visual guides do not change exclusion rules or calculated slopes.
+
+## BAS and profile views
+
+In **BAS ▸ Generate from polygons…**, choose polygon layers and optional classification fields. For polygons produced by the seabed description tool, choose `soil_description`. For separate soil-type layers, leave fields unchecked to use their layer names. Review the generated KP ranges, lengths and flagged intervals, then choose **Apply changes**. Right-click a row and choose **Go to section** to inspect it on the route.
+
+The generation dialog shows the KP extent. With no applied scope, **Use full route and generate** uses the full route for this draft. On repeat runs, matching intervals are skipped. You can stage revised polygon values for the same interval or add selected overlaps for manual reconciliation. Existing notes stay with their rows.
+
+In the profile’s **View** menu, tick **Bathymetry**, **Slope** and **Ground model (below seabed)** individually. They share a KP window. Drag the divider between any two visible plots to change their heights. **Find seabed** centres bathymetry vertically within the current KP window and keeps its zoom.
+
+**Event and section lane** shows plan events and section ranges above the plots. For a registered Workbench RPL, **Event lane contents** also lets you choose repeaters, other cable bodies, crossings, alter courses and other events. Hover over a tick for its exact KP when labels are crowded. **Full-route navigator** shows the whole route with bathymetry where sampled. Drag its window to pan or either edge to zoom.
+
+Enable **View ▸ RPL cable type bar** to see the active RPL’s cable types. The bar follows colours set in the map layer’s **CableType** categories and uses the shared palette for other types. **View ▸ Cable type colours…** opens the same palette editor as the Workbench. The bar works independently of the event lane. Hover for a type and its measured KP range, or click to go to that KP on the map. Gaps are legs with no recorded cable type.
+
+Drag the divider to resize the planning table and profiles. Click **Profiles** to fold the plots away, or **Expand** to give them the whole Planning tab. **Restore split** returns to the previous arrangement.
+
+The HTML plan report draws its profile from the saved bathymetry, soil units and burial targets at the report’s stated KP extent. Out-of-date bathymetry is identified and omitted. Use **View ▸ Export profile image…** to capture the live view and its zoom.
+
+Ground Model **Sources…** lists original measurement files and live placement layers. Locate a moved workbook, AGS file or layer and save its link while retaining imported CPT readings and numeric measurements. The numeric dataset's **Check…** window also opens Sources. Missing originals and investigations without KP ranges are reported separately.
+
+For investigation measurements, see the [numeric dataset workflow](GROUND_NUMERIC_PROFILES.md) and [CPTs from AGS files](GEOTECHNICAL_CPT.md).
+
+## Damaged or conflicting Burial Planner files
+
+If SQLite reports **database disk image is malformed**, the affected write failed.
+Exclusion results can remain visible in the current session without being saved;
+the planner marks them **NOT SAVED** and stops generation after that failure.
+Other edits may have reached the file, so keep every candidate copy.
+
+For OneDrive / SharePoint conflicts, close QGIS on all editing machines and pause
+sync before copying or recovering files. Preserve each GeoPackage together with
+any matching `-wal`, `-shm` and `-journal` files; do not delete those sidecars or
+replace a recent backup-named file with an older original based on its name.
+
+Use **Burial Planner → Plan file… → Check / recover GeoPackages…** to select
+copies and compare SQLite integrity, saved plan names and modification times,
+change-log times, and stored row counts. File timestamps alone cannot establish
+which copy has the intended work. Damaged files can produce incomplete summaries.
+The check is available even when a plan file cannot be opened.
+
+**Create checked copy…** makes a new SQLite snapshot including committed WAL
+data. **Try index repair in a new copy…** also rebuilds indexes in that copy and
+keeps the output only if its SQLite integrity check passes. This can fix some
+index damage; it cannot salvage unreadable table pages, merge conflicting edits,
+or recover changes that never saved. Review the recovered plans before adopting
+the new file using **Open existing plans…**. A passing SQLite check does not
+validate every geometry, external source link, or plan decision.
+
+Starting a new file is a reasonable alternative when rebuilding is easier.
+Keep working GeoPackages in an unsynced local folder with one editor at a time.
+Hand off checked snapshots after closing QGIS; cloud file sync does not coordinate
+concurrent database edits. Burial Planner, Workbench and Planner migrations now
+require checked SQLite snapshots before changing an older schema, preserve
+existing backups, and stop if a backup fails.
