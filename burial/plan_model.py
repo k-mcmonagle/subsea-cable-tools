@@ -119,6 +119,8 @@ class PlanModel(QObject):
         self.ground_classes: List[Dict] = []    # project-scoped
         self.bas_rows: List[Dict] = []          # decoded (values dict)
         self.path_result: Optional[Dict] = None
+        self._path_section_basis = None
+        self.sectionsChanged.connect(self._path_sections_changed)
         self.context = generation.ResolutionContext()
         # Latest Exclusions recompute (persisted in bp_analysis). Display
         # only: section derivation keeps using ``context`` — the resolution
@@ -288,6 +290,7 @@ class PlanModel(QObject):
         self.risk_checks = self.store.list_risk_checks(plan_id)
         self.hazards = self.store.list_hazards(plan_id)
         self.path_result = self.store.get_path_result(plan_id)
+        self._path_section_basis = None  # Recheck the on-disk display after another editor's session.
         self.ground_units = self.store.list_ground_units(plan_id)
         self.refresh_ground_classes(emit=False)
         self._load_bas_rows()
@@ -347,6 +350,7 @@ class PlanModel(QObject):
         self.bas_rows = []
         self.path_result = None
         self.context = generation.ResolutionContext()
+        self._path_section_basis = None
         self.analysis_row = None
         self.analysis_context = None
         self.analysis_nodata = []
@@ -1759,6 +1763,35 @@ class PlanModel(QObject):
     def path_config(self) -> Dict:
         return path_data.config_from_plan(self.plan)
 
+    def path_plough_limits(self) -> path_data.PloughLimits:
+        return path_data.planned_plough_limits(self.sections, self.label_method, self.direction)
+
+    def _path_sections_changed(self) -> None:
+        if not self.path_result or not self.path_config().get("plough_sections_only"):
+            self._path_section_basis = None
+            return
+        basis = (self.path_result.get("path_id"), self.path_plough_limits())
+        previous = self._path_section_basis
+        if basis == previous:
+            return
+        self._path_section_basis = basis
+        if previous is None or previous[0] != basis[0]:
+            try:
+                matches = path_layers.track_caches_match(
+                    self.store, self.plan, self.path_result, self.path_state())
+            except Exception as exc:
+                self.storeError.emit(f"Installation path layers could not be checked: {exc}")
+                matches = True  # Leave the saved display available if the file could not be read.
+            if not matches:
+                displayed = map_layers.plan_layer_exists(
+                    QgsProject.instance(), self.store.gpkg_path, self.plan, schema.tool_path_layer_name)
+                self.refresh_path_layers(ensure=displayed)
+        else:
+            stored = path_data.parse_json_field(self.path_result, "fingerprints_json", {})
+            if stored.get("plough_limits") in (basis[1].fingerprint(), previous[1].fingerprint()):
+                self.refresh_path_layers()
+        self.pathsChanged.emit()
+
     def path_fingerprints(self, config: Optional[Dict] = None,
                           depth_basis: Optional[str] = None) -> Dict[str, str]:
         config = dict(config or self.path_config())
@@ -1777,7 +1810,8 @@ class PlanModel(QObject):
                 depth_basis += "|live-sampling"
         return path_data.build_fingerprints(
             self.plan, self.route_geometry_fingerprint(), tool, tool_config,
-            config, layback, depth_basis, kp_path=self.kp_path_component())
+            config, layback, depth_basis, kp_path=self.kp_path_component(),
+            plough_limits=self.path_plough_limits() if config.get("plough_sections_only") else None)
 
     def path_state(self, config: Optional[Dict] = None) -> Dict[str, str]:
         state = path_data.result_state(
@@ -1797,14 +1831,47 @@ class PlanModel(QObject):
                     return old
         return state
 
-    def save_path_result(self, row: Dict) -> bool:
+    def path_rerun_message(self, state: Dict[str, str]) -> str:
+        if "stale" not in state.values():
+            return ""
+        stored = path_data.parse_json_field(self.path_result, "fingerprints_json", {})
+        if self.path_config().get("plough_sections_only") and stored.get("plough_limits"):
+            limits = self.path_plough_limits()
+            if stored["plough_limits"] != limits.fingerprint():
+                return "Planned PLDN / PLUP limits changed. " + (
+                    limits.issue or "Generate the installation paths again.")
+        return "Installation path inputs changed. Generate the installation paths again."
+
+    def save_path_result(self, row: Dict, expected_path_id: Optional[str] = None) -> bool:
         """Persist one derived result, then refresh its map caches."""
         if not self.plan_id:
             return False
         row = dict(row)
         row["plan_id"] = self.plan_id
-        ok, _ = self._store_write(
-            "save the installation paths", self.store.save_path_result, row)
+
+        def write():
+            saved = self._current_header(self.plan, allow_text_edits=True)
+            if expected_path_id is not None:
+                current = self.store.get_path_result(self.plan_id) or {}
+                if (current.get("path_id") or "") != expected_path_id:
+                    raise _DraftChanged("The saved installation path changed during generation. "
+                                        "Reload the plan before generating again.")
+            basis = path_data.parse_json_field(row, "fingerprints_json", {}).get("plough_limits")
+            if basis:
+                saved_tools = self.store.list_tools()
+                if (tools.plan_default_config(saved, saved_tools)
+                        != tools.plan_default_config(self.plan, self.tools)):
+                    raise _DraftChanged("The saved plough configuration changed during generation. "
+                                        "Reload the plan and generate the installation paths again.")
+                limits = path_data.planned_plough_limits(
+                    self.store.list_sections(self.plan_id),
+                    tools.plan_label_method(saved, saved_tools), self.direction)
+                if limits.fingerprint() != basis:
+                    raise _DraftChanged("The saved PLDN / PLUP limits changed during generation. "
+                                        "Reload the plan and generate the installation paths again.")
+            self.store.save_path_result(row)
+
+        ok, _ = self._store_transaction("save the installation paths", write)
         if not ok:
             return False
         self.path_result = self.store.get_path_result(self.plan_id)
@@ -1828,6 +1895,9 @@ class PlanModel(QObject):
     def refresh_path_layers(self, ensure: bool = True) -> None:
         if not self.plan:
             return
+        self._path_section_basis = ((self.path_result.get("path_id"), self.path_plough_limits())
+                                    if self.path_result and self.path_config().get("plough_sections_only")
+                                    else None)
         try:
             path_layers.write_path_layers(
                 self.store, self.plan, self.path_result, self.path_state())

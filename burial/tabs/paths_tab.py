@@ -464,8 +464,9 @@ class PathsTab(QWidget):
         self._generation = 0
         self._radius_rules = []  # staged bands; persisted on Apply/Generate
         self._adjustments: List[Dict] = []  # staged manual shaping points
-        self._dcc_series: tuple = ([], [])  # plotted KP / DCC arrays
+        self._dcc_segments = []  # one sorted KP / DCC pair per continuous track
         self._dcc_available = False
+        self.rerun_message = ""
 
         # Short laptop screens (and the ~450 px docked height) cannot show
         # the full settings stack AND useful results at once. The tab is a
@@ -535,6 +536,13 @@ class PathsTab(QWidget):
             "recovery excursion. Generation runs in the "
             "background and can be stopped at any time.")
         form.addRow("Path objective:", self.mode_combo)
+        self.plough_sections_check = QCheckBox("Use planned plough sections only (PLDN to PLUP)")
+        self.plough_sections_check.setToolTip(
+            "Solve each plough deployment separately with the plan default plough configuration. "
+            "The tool starts at PLDN and approaches PLUP along that section. Skips, other burial "
+            "methods and vessel transit between deployments are omitted. Manual offsets apply "
+            "only inside a deployment.")
+        form.addRow("Path coverage:", self.plough_sections_check)
         radius_rules_row = QHBoxLayout()
         self.radius_rules_label = QLabel("Constant tool radius")
         radius_rules_row.addWidget(self.radius_rules_label, 1)
@@ -864,7 +872,9 @@ class PathsTab(QWidget):
 
     def _current_config(self) -> Dict:
         return {
+            **self.model.path_config(),
             "mode": self.mode_combo.currentData() or path_data.MODE_FILLET,
+            "plough_sections_only": self.plough_sections_check.isChecked(),
             "max_deviation_m": self.max_deviation_spin.value(),
             "layback_id": self._profile_id(),
             "generate_barge": self.generate_barge_check.isChecked(),
@@ -1075,39 +1085,39 @@ class PathsTab(QWidget):
             self.results_splitter.saveState())
 
     def _dcc_at(self, kp: float) -> Optional[float]:
-        kps, values = self._dcc_series
-        if not kps:
-            return None
         import bisect
 
-        index = bisect.bisect_left(kps, float(kp))
-        if index <= 0:
-            return values[0]
-        if index >= len(kps):
-            return values[-1]
-        x0, x1 = kps[index - 1], kps[index]
-        if x1 <= x0:
-            return values[index]
-        t = (float(kp) - x0) / (x1 - x0)
-        return values[index - 1] + t * (values[index] - values[index - 1])
+        for kps, values in self._dcc_segments:
+            if kps[0] <= kp <= kps[-1]:
+                index = bisect.bisect_left(kps, kp)
+                if kps[index] == kp:
+                    return values[index]
+                t = (kp - kps[index - 1]) / (kps[index] - kps[index - 1])
+                return values[index - 1] + t * (values[index] - values[index - 1])
+        return None
 
     def _refresh_dcc_plot(self, summary: Dict, diagnostics) -> None:
-        series = summary.get("dcc") if isinstance(summary, dict) else None
-        kps = list((series or {}).get("kp") or [])
-        values = list((series or {}).get("m") or [])
-        if len(kps) != len(values) or len(kps) < 2:
-            self._dcc_series = ([], [])
+        self._dcc_segments = []
+        plot_kps, plot_values = [], []
+        for run in summary.get("plough_runs", [summary]):
+            series = run.get("dcc") or {}
+            kps, values = series.get("kp") or [], series.get("m") or []
+            if len(kps) < 2 or len(values) != len(kps):
+                continue
+            if plot_kps:
+                plot_kps.append(float("nan"))
+                plot_values.append(float("nan"))
+            plot_kps.extend(kps)
+            plot_values.extend(values)
+            # Travel order for drawing, ascending KP for interpolation.
+            order = sorted(range(len(kps)), key=kps.__getitem__)
+            self._dcc_segments.append(([kps[i] for i in order], [values[i] for i in order]))
+        self._dcc_curve.setData(plot_kps, plot_values, connect="finite")
+        if not self._dcc_segments:
             self._dcc_available = False
             self.show_dcc.setEnabled(False)
             self.dcc_box.setVisible(False)
             return
-        # The hover/marker interpolator needs ascending KP; the raw series
-        # is in travel order (descending for direction −1, locally
-        # non-monotone through turn-out excursions), so keep a sorted copy.
-        order = sorted(range(len(kps)), key=kps.__getitem__)
-        self._dcc_series = ([kps[i] for i in order],
-                            [values[i] for i in order])
-        self._dcc_curve.setData(kps, values)
         spots = []
         for item in diagnostics if isinstance(diagnostics, list) else []:
             try:
@@ -1143,6 +1153,7 @@ class PathsTab(QWidget):
             return
         dcc = self._dcc_at(kp)
         if dcc is None:
+            self.dcc_readout.setText(f"KP {kp:.3f} is outside the generated tool path.")
             return
         side = "port" if dcc > 0 else ("starboard" if dcc < 0 else "on route")
         self.dcc_readout.setText(
@@ -1158,7 +1169,7 @@ class PathsTab(QWidget):
             kp = float(view_point.x())
         except Exception:
             return
-        if self.dock is not None and self._dcc_series[0]:
+        if self.dock is not None and self._dcc_at(kp) is not None:
             self.dock.goto_kp(kp)
 
     # -- diagnostics table sync -------------------------------------------------
@@ -1213,13 +1224,29 @@ class PathsTab(QWidget):
                 self.model.section_method(s) for s in self.model.sections
                 if s.get("kind") == schema.SECTION_BURIAL)
             if m != schema.normalise_method(tool.get("tool_type") or "")})
-        if other and QMessageBox.question(
+        sections_only = self.plough_sections_check.isChecked()
+        if not sections_only and other and QMessageBox.question(
                 self, "Installation Paths",
                 f"This plan also has {', '.join(other)} sections. The installation "
                 f"path uses the default tool ({tool.get('name') or '?'}) and its "
                 f"turning radius for the whole route.\n\nGenerate anyway?",
                 MESSAGE_BOX_YES | MESSAGE_BOX_NO, MESSAGE_BOX_NO) != MESSAGE_BOX_YES:
             return
+        limits = self.model.path_plough_limits() if sections_only else None
+        if limits and limits.issue:
+            QMessageBox.warning(self, "Installation Paths", limits.issue)
+            return
+        if sections_only and any(
+                (s.get("tool_id") and s["tool_id"] != tool.get("tool_id")) or
+                (s.get("tool_config_id") and s["tool_config_id"] != config_row.get("config_id"))
+                for s in self.model.sections if s.get("kind") == schema.SECTION_BURIAL
+                and self.model.section_method(s) == schema.METHOD_PLOUGH):
+            if QMessageBox.question(
+                    self, "Installation Paths",
+                    "Some plough sections have a different tool or configuration. "
+                    "Generate all included runs using the plan default plough configuration?",
+                    MESSAGE_BOX_YES | MESSAGE_BOX_NO, MESSAGE_BOX_NO) != MESSAGE_BOX_YES:
+                return
         if not self._apply_settings():
             return
         path_config = self.model.path_config()
@@ -1276,7 +1303,7 @@ class PathsTab(QWidget):
                 display, tool.get("tool_type") or "", fingerprints,
                 path_config, layback_profile=layback,
                 depth=depth_snapshot, depth_samples=depth_samples,
-                radius_rules=radius_rules)
+                radius_rules=radius_rules, plough_limits=limits)
         except Exception as exc:
             QMessageBox.warning(self, "Installation Paths",
                                 f"The task could not be prepared:\n{exc}")
@@ -1284,6 +1311,7 @@ class PathsTab(QWidget):
         self._generation += 1
         generation = self._generation
         plan_id = self.model.plan_id
+        previous_path_id = (self.model.path_result or {}).get("path_id") or ""
 
         def finished(task: InstallationPathTask) -> None:
             if generation != self._generation:
@@ -1311,8 +1339,10 @@ class PathsTab(QWidget):
             if self.model.path_fingerprints() != fingerprints:
                 self.status_label.setText("Path inputs changed during generation. Generate again for the current plan.")
                 return
-            if self.model.save_path_result(task.result.registry_row(work)):
+            if self.model.save_path_result(task.result.registry_row(work), previous_path_id):
                 self.status_label.setText("Installation paths generated and saved.")
+            else:
+                self.status_label.setText("The generated installation paths could not be saved.")
 
         self._task = InstallationPathTask(work, finished)
         self._task.progressChanged.connect(
@@ -1425,6 +1455,8 @@ class PathsTab(QWidget):
             is_plough = schema.normalise_method(
                 (effective_tool or {}).get("tool_type") or "") \
                 == schema.METHOD_PLOUGH
+            self.plough_sections_check.setChecked(bool(config.get("plough_sections_only")))
+            self.plough_sections_check.setEnabled(is_plough or self.plough_sections_check.isChecked())
             self.generate_barge_check.setChecked(
                 bool(config.get("generate_barge")) and is_plough)
             self.generate_barge_check.setEnabled(is_plough)
@@ -1456,12 +1488,15 @@ class PathsTab(QWidget):
                 "tool": "missing", "barge": "missing"}
             row = self.model.path_result or {}
             summary = path_data.parse_json_field(row, "summary_json", {})
+            self.rerun_message = self.model.path_rerun_message(state)
             if state["tool"] == "missing":
                 status = "No path generated."
             else:
                 status = (f"Tool path: {state['tool']}; barge track: "
                           f"{state['barge']}. Generated "
                           f"{row.get('generated_utc') or 'at an unknown time'}.")
+                if self.rerun_message:
+                    status += " " + self.rerun_message
             if self._task is None:
                 self.status_label.setText(status)
             if summary:
@@ -1481,6 +1516,11 @@ class PathsTab(QWidget):
                         f"{float(summary.get('radius_min_m') or 0):g}–"
                         f"{float(summary.get('radius_max_m') or 0):g} m "
                         f"(depth-based)"))
+                if summary.get("plough_runs"):
+                    bits.insert(0, f"{len(summary['plough_runs'])} PLDN to PLUP run(s)")
+                if summary.get("omitted_adjustments"):
+                    bits.append(f"{summary['omitted_adjustments']} manual offset(s) outside "
+                                "the interiors of the plough runs omitted")
                 dcc_max = summary.get("dcc_max_abs_m")
                 if dcc_max is not None:
                     try:
@@ -1497,7 +1537,7 @@ class PathsTab(QWidget):
                 if summary.get("recovery_control_count"):
                     bits.append(
                         f"{int(summary['recovery_control_count'])} control(s) "
-                        "covered by a farther-downstream recovery")
+                        "in an extended turning manoeuvre")
                 if summary.get("wide_recovery"):
                     bits.append(
                         "wide endpoint recovery used — review route scope")

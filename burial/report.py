@@ -453,7 +453,7 @@ def build_report_html(plan: Dict,
              str(path_summary.get("compound_cluster_count") or 0)),
             ("Course changes not met exactly (best fit / review)",
              str(path_summary.get("best_fit_count") or 0)),
-            ("Controls in downstream recovery",
+            ("Controls in an extended turning manoeuvre",
              str(path_summary.get("recovery_control_count") or 0)),
             ("Wide endpoint recovery",
              "yes — review route scope"
@@ -475,6 +475,16 @@ def build_report_html(plan: Dict,
              f"{float(depth_diff_worst):+.1f} m"
              if depth_diff_worst is not None else "not sampled"),
         ]
+        if path_summary.get("plough_runs"):
+            runs = path_summary["plough_runs"]
+            path_meta.append(("Plough coverage (PLDN to PLUP)",
+                              ", ".join(f"KP {_kp(run['pldn_kp'])} to {_kp(run['plup_kp'])}"
+                                        for run in runs)))
+            if path_summary.get("barge_generated"):
+                path_meta.append(("Tow track", "During plough deployments only. Vessel transit is omitted."))
+            if path_summary.get("omitted_adjustments"):
+                path_meta.append(("Manual offsets outside the plough run interiors",
+                                  f"{path_summary['omitted_adjustments']} omitted"))
         parts.append("<p class='meta'>" + "<br>".join(
             f"<b>{_esc(key)}:</b> {_esc(value)}"
             for key, value in path_meta) + "</p>")

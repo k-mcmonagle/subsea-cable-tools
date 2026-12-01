@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Dict, Optional
 
-from qgis.core import QgsProject
+from qgis.core import QgsFeatureRequest, QgsProject
 
 from ..processing.cable_lay_parsers import WKT_KEY
 from ..qgis_compat import WKB_LINESTRING, WKB_POINT
@@ -87,6 +87,27 @@ def apply_path_issues_style(layer) -> None:
     layer.triggerRepaint()
 
 
+def track_caches_match(store, plan: Dict, result: Dict, state: Dict[str, str]) -> bool:
+    """Check the saved display on reopen before rewriting a shared GeoPackage."""
+    args = _base_args(plan)
+    for part, field, name in (
+            ("tool", "tool_path_wkt", schema.tool_path_layer_name),
+            ("barge", "barge_track_wkt", schema.barge_track_layer_name)):
+        layer = store.open_layer(name(*args))
+        count = len(path_data.lines_from_wkt(result.get(field)))
+        if layer is None or not layer.isValid():
+            if count:
+                return False
+            continue
+        if layer.featureCount() != count:
+            return False
+        if count:
+            row = next(layer.getFeatures(QgsFeatureRequest().setLimit(1)), None)
+            if row is None or row["path_id"] != result["path_id"] or row["status"] != state[part]:
+                return False
+    return True
+
+
 def write_path_layers(store, plan: Dict, result: Optional[Dict],
                       state: Optional[Dict[str, str]] = None) -> None:
     """Rebuild all three map layers from the authoritative registry row."""
@@ -97,35 +118,38 @@ def write_path_layers(store, plan: Dict, result: Optional[Dict],
     plan_id = plan.get("plan_id") or ""
     summary = path_data.parse_json_field(result, "summary_json", {})
     config = path_data.parse_json_field(result, "config_json", {})
+    runs = summary.get("plough_runs") or []
 
     tool_rows = []
-    if result.get("tool_path_wkt"):
+    for index, line in enumerate(path_data.lines_from_wkt(result.get("tool_path_wkt"))):
+        metrics = runs[index] if index < len(runs) else summary
         tool_rows.append({
             "path_id": path_id, "plan_id": plan_id,
             "mode": config.get("mode") or summary.get("mode") or "",
             "tool": summary.get("tool") or "",
             "radius_m": summary.get("radius_m"),
-            "length_m": summary.get("length_m"),
-            "max_offset_m": summary.get("max_offset_m"),
-            "rms_offset_m": summary.get("rms_offset_m"),
+            "length_m": metrics.get("length_m"),
+            "max_offset_m": metrics.get("max_offset_m"),
+            "rms_offset_m": metrics.get("rms_offset_m"),
             "status": state.get("tool") or "stale",
             "generated_utc": result.get("generated_utc") or "",
-            WKT_KEY: result.get("tool_path_wkt"),
+            WKT_KEY: line,
         })
     store.write_spatial_layer(schema.tool_path_layer_name(*args),
                               schema.TOOL_PATH_LAYER_FIELDS,
                               WKB_LINESTRING, tool_rows)
 
     barge_rows = []
-    if result.get("barge_track_wkt"):
+    for index, line in enumerate(path_data.lines_from_wkt(result.get("barge_track_wkt"))):
+        metrics = runs[index] if index < len(runs) else summary
         barge_rows.append({
             "path_id": path_id, "plan_id": plan_id,
             "layback": summary.get("layback_name") or "",
-            "length_m": summary.get("barge_length_m"),
-            "min_radius_m": summary.get("barge_min_radius_m"),
+            "length_m": metrics.get("barge_length_m"),
+            "min_radius_m": metrics.get("barge_min_radius_m"),
             "status": state.get("barge") or "stale",
             "generated_utc": result.get("generated_utc") or "",
-            WKT_KEY: result.get("barge_track_wkt"),
+            WKT_KEY: line,
         })
     store.write_spatial_layer(schema.barge_track_layer_name(*args),
                               schema.BARGE_TRACK_LAYER_FIELDS,

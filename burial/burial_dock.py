@@ -315,6 +315,7 @@ class BurialPlannerDock(QDockWidget):
         self._tab_titles = {
             self.inputs_tab: "Inputs",
             self.profile_tab: "Bathymetry Profile",
+            self.paths_tab: "Installation Paths",
         }
         self.workflow_tabs = _PageTabs()
         self.workflow_tabs.addTab(self.splitter, "Planning")
@@ -534,6 +535,7 @@ class BurialPlannerDock(QDockWidget):
         self.model.planChanged.connect(self._clear_footprint_cache)
         self.model.toolsChanged.connect(self._clear_footprint_cache)
         self.model.pathsChanged.connect(self._clear_footprint_cache)
+        self.model.pathsChanged.connect(self._refresh_tab_badges)
         self.model.vesselsChanged.connect(self._clear_footprint_cache)
         self.model.eventsChanged.connect(self._refresh_profile_events)
         self.model.sectionsChanged.connect(self._refresh_profile_sections)
@@ -954,7 +956,9 @@ class BurialPlannerDock(QDockWidget):
         if not plan:
             set_badge(self.inputs_tab, False, "")
             set_badge(self.profile_tab, False, "")
+            set_badge(self.paths_tab, False, "")
             return
+        set_badge(self.paths_tab, bool(self.paths_tab.rerun_message), self.paths_tab.rerun_message)
         route_missing = self.model.route is None
         scope_zero = self.model.gen_params().scope.length_km <= 1e-9
         bathy_missing = not self.model.depth_config().is_configured()
@@ -2347,48 +2351,46 @@ class BurialPlannerDock(QDockWidget):
         return self._ensure_outline_band("_footprint_band", geom_type,
                                          QColor(31, 119, 180))
 
-    def _path_display_points(self):
-        """(tool path points, barge points) parsed from the saved result."""
+    def _path_display_parts(self):
+        """Paired tool and tow tracks with their saved deployment limits."""
         result = self.model.path_result or {}
         path_id = str(result.get("path_id") or "")
         if not path_id or not result.get("tool_path_wkt"):
-            return [], []
+            return []
         cached = self._path_points_cache.get(path_id)
         if cached is None:
-            cached = (path_data.parse_linestring_wkt(
-                          result.get("tool_path_wkt") or ""),
-                      path_data.parse_linestring_wkt(
-                          result.get("barge_track_wkt") or ""))
-            points, barge = cached
-            if len(points) >= 2 and self.model.route is not None:
-                start = self.model.route.kp_at_point(QgsPointXY(*points[0]))
-                end = self.model.route.kp_at_point(QgsPointXY(*points[-1]))
-                if start is not None and end is not None and (
-                        (end.kp_km - start.kp_km) * self.model.direction < 0):
-                    cached = (list(reversed(points)), list(reversed(barge)))
+            cached = []
+            tool_lines = path_data.lines_from_wkt(result["tool_path_wkt"])
+            barge_lines = path_data.lines_from_wkt(result.get("barge_track_wkt"))
+            runs = path_data.parse_json_field(result, "summary_json", {}).get("plough_runs") or []
+            for index, line in enumerate(tool_lines):
+                points = path_data.parse_linestring_wkt(line)
+                barge = (path_data.parse_linestring_wkt(barge_lines[index])
+                         if index < len(barge_lines) else [])
+                limits = None
+                reverse = False
+                if index < len(runs):
+                    down, up = runs[index]["pldn_kp"], runs[index]["plup_kp"]
+                    limits = (min(down, up), max(down, up))
+                    reverse = (up - down) * self.model.direction < 0
+                elif len(points) >= 2 and self.model.route is not None:
+                    start = self.model.route.kp_at_point(QgsPointXY(*points[0]))
+                    end = self.model.route.kp_at_point(QgsPointXY(*points[-1]))
+                    reverse = (start is not None and end is not None
+                               and (end.kp_km - start.kp_km) * self.model.direction < 0)
+                if reverse:
+                    points.reverse()
+                    barge.reverse()
+                cached.append((limits, points, barge))
             self._path_points_cache = {path_id: cached}
+            self._path_snap_cache.clear()
         return cached
 
-    def _nearest_path_index(self, points, kp: float) -> Optional[int]:
-        if len(points) < 2:
-            return None
-        anchor = self.model.route.point_at_kp(float(kp), clamp=True)
-        if anchor is None:
-            return None
-        ax, ay = float(anchor.x()), float(anchor.y())
-        # Longitude compression: adequate for nearest-vertex picking at the
-        # sub-kilometre offsets an installation path can reach.
-        scale = max(0.05, math.cos(math.radians(min(89.0, abs(ay)))))
-        return min(range(len(points)), key=lambda i: (
-            ((points[i][0] - ax) * scale) ** 2 + (points[i][1] - ay) ** 2))
-
-    @staticmethod
-    def _polyline_pose(points, index: int):
-        """(anchor, before, after) WGS84 triplet at a polyline vertex."""
-        anchor = QgsPointXY(points[index][0], points[index][1])
-        before = QgsPointXY(*points[max(0, index - 1)])
-        after = QgsPointXY(*points[min(len(points) - 1, index + 1)])
-        return anchor, before, after
+    def _path_display_points(self, kp=None):
+        for limits, points, barge in self._path_display_parts():
+            if limits is None or (kp is not None and limits[0] - 1e-9 <= kp <= limits[1] + 1e-9):
+                return points, barge
+        return [], []
 
     def _place_body_outline(self, outline, pose, dest_crs):
         try:
@@ -2411,13 +2413,18 @@ class BurialPlannerDock(QDockWidget):
         if not self.footprint_toggle.isChecked() or self.canvas is None \
                 or self.model.route is None:
             return
-        tool_points, barge_points = self._path_display_points()
-        anchor_index = self._nearest_path_index(tool_points, kp)
+        tool_points, barge_points = self._path_display_points(kp)
+        if not tool_points and self._path_display_parts():
+            self._hide_footprint()
+            return
         tool_pose = barge_pose = None
-        if anchor_index is not None:
-            tool_pose = self._polyline_pose(tool_points, anchor_index)
-            if anchor_index < len(barge_points):
-                barge_pose = self._polyline_pose(barge_points, anchor_index)
+        if tool_points:
+            anchor = self.model.route.point_at_kp(kp, clamp=True)
+            snap = self._snap_to_tool_path(anchor, tool_points) if anchor is not None else None
+            if snap is not None:
+                tool_pose = self._segment_pose(tool_points, *snap)
+                if snap[0] + 1 < len(barge_points):
+                    barge_pose = self._segment_pose(barge_points, *snap)
         self._draw_outlines(kp, tool_pose, barge_pose)
 
     def _draw_outlines(self, kp, tool_pose, barge_pose) -> None:
@@ -2574,15 +2581,14 @@ class BurialPlannerDock(QDockWidget):
 
         Snapping runs on a longitude-compressed copy of the path held in a
         ``QgsGeometry`` so ``closestSegmentWithContext`` (C++) does the
-        per-mouse-move work; adequate for the sub-kilometre offsets an
-        installation path can reach (same convention as
-        :meth:`_nearest_path_index`).
+        per-mouse-move work independently for each deployment.
         """
         if len(points) < 2:
             return None
         result = self.model.path_result or {}
         path_id = str(result.get("path_id") or "")
-        entry = self._path_snap_cache.get(path_id) if path_id else None
+        key = (path_id, id(points))
+        entry = self._path_snap_cache.get(key) if path_id else None
         if entry is None:
             mean_lat = sum(p[1] for p in points) / len(points)
             scale = max(0.05, math.cos(math.radians(min(89.0,
@@ -2590,7 +2596,8 @@ class BurialPlannerDock(QDockWidget):
             geom = QgsGeometry.fromPolylineXY(
                 [QgsPointXY(p[0] * scale, p[1]) for p in points])
             entry = (scale, geom)
-            self._path_snap_cache = {path_id: entry} if path_id else {}
+            if path_id:
+                self._path_snap_cache[key] = entry
         scale, geom = entry
         probe = QgsPointXY(float(wgs_point.x()) * scale,
                            float(wgs_point.y()))
@@ -2634,7 +2641,15 @@ class BurialPlannerDock(QDockWidget):
         wgs = self._canvas_to_wgs84(map_point)
         if wgs is None:
             return
-        tool_points, barge_points = self._path_display_points()
+        parts = self._path_display_parts()
+        cursor_kp = None
+        if parts and parts[0][0] is not None:
+            hit = self.model.route.kp_at_point(wgs) if self.model.route is not None else None
+            cursor_kp = hit.kp_km if hit is not None else None
+        tool_points, barge_points = self._path_display_points(cursor_kp)
+        if parts and not tool_points:
+            self._hide_footprint()
+            return
         tool_pose = barge_pose = kp = None
         snap = self._snap_to_tool_path(wgs, tool_points)
         if snap is not None:

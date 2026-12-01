@@ -1426,7 +1426,8 @@ def _compound_replacement(route: Sequence[Point], chainages: Sequence[float],
                           fraction_progress: Optional[
                               Callable[[float], None]] = None,
                           recovery: bool = False,
-                          allow_wide_recovery: bool = False
+                          allow_wide_recovery: bool = False,
+                          within_run: Optional[Callable[[Point], bool]] = None,
                           ) -> _Replacement:
     _rs, _re, radius = _compound_window(corners, group)
     anchor_start = point_at_distance(route, chainages, start)
@@ -1491,6 +1492,8 @@ def _compound_replacement(route: Sequence[Point], chainages: Sequence[float],
                 if outcome is None:
                     continue
                 candidate, survivors = outcome
+                if within_run is not None and not all(map(within_run, candidate.points)):
+                    continue
                 key = (candidate.max_offset_m, candidate.rms_offset_m,
                        candidate.length_m)
                 if best is None or key < best[0]:
@@ -1647,7 +1650,8 @@ def generate_route_path(route_points: Sequence[Point], radius_m: float,
                             Callable[[int, float], float]] = None,
                         extra_controls: Optional[
                             Sequence[Tuple[float, Point]]] = None,
-                        max_cluster_size: int = 8
+                        max_cluster_size: int = 8,
+                        within_run: Optional[Callable[[Point], bool]] = None,
                         ) -> RoutePathResult:
     """Generate a radius-constrained path over every route course change.
 
@@ -1677,6 +1681,8 @@ def generate_route_path(route_points: Sequence[Point], radius_m: float,
     path must additionally pass through (user path adjustments); each forces
     a compound solve around its station.  ``max_cluster_size`` bounds the
     corners solved in one heading lattice; larger clusters are chunked.
+    With a within_run predicate, candidates must stay in the deployment.
+    A tight terminal turn can borrow more of its preceding approach.
     """
     route = clean_polyline(route_points)
     if len(route) < 2:
@@ -1721,6 +1727,8 @@ def generate_route_path(route_points: Sequence[Point], radius_m: float,
         use_compound = through or len(group) > 1 \
             or corners[group[0]].fillet is None \
             or any(corners[member].adjustment for member in group)
+        if not use_compound and within_run is not None:
+            use_compound = not all(map(within_run, corners[group[0]].fillet.points))
         if not use_compound:
             corner = corners[group[0]]
             fillet = corner.fillet
@@ -1752,7 +1760,7 @@ def generate_route_path(route_points: Sequence[Point], radius_m: float,
             next_start = chainages[-1]
         requested_start, requested_end, group_radius = \
             _compound_window(corners, group)
-        start = max(0.0, requested_start, previous_end)
+        start = max(0.0, item.get("approach_start", requested_start), previous_end)
         forced_rejoin = item.get("rejoin_end")
         end = (min(chainages[-1], float(forced_rejoin))
                if forced_rejoin is not None
@@ -1820,8 +1828,9 @@ def generate_route_path(route_points: Sequence[Point], radius_m: float,
                 start, end, cancel, fraction_progress,
                 recovery=bool(item.get("recovery")),
                 allow_wide_recovery=(
-                    index + 1 >= len(plan_items)
-                    and end >= chainages[-1] - 1e-7))
+                    within_run is None and index + 1 >= len(plan_items)
+                    and end >= chainages[-1] - 1e-7),
+                within_run=within_run)
         except PathGeometryError:
             if index + 1 < len(plan_items):
                 # The original exit pose is too close for a credible direct
@@ -1840,6 +1849,27 @@ def generate_route_path(route_points: Sequence[Point], radius_m: float,
                 item["rejoin_end"] = min(chainages[-1], end + advance)
                 item["recovery"] = True
                 continue
+            if within_run is not None:
+                # PLUP is fixed. Give the approach more of the preceding leg
+                # before considering an earlier turn as part of this manoeuvre.
+                if start > previous_end + 1e-6:
+                    item["approach_start"] = max(previous_end, start - max(2.0 * group_radius, end - start))
+                    item["recovery"] = True
+                    continue
+                if index and item.get("start") is None:
+                    previous = plan_items[index - 1]
+                    if len(previous["group"]) + len(group) <= max_cluster_size:
+                        plan_items.pop(index - 1)
+                        replacements.pop()
+                        item["group"] = previous["group"] + group
+                        item["start"] = previous.get("start")
+                        item.pop("approach_start", None)
+                        item["recovery"] = True
+                        index -= 1
+                        continue
+                raise PathGeometryError(
+                    f"Could not fit a forward-only approach inside the deployment at a "
+                    f"{group_radius:g} m turning radius. Review the plough limits and tool configuration.")
             raise
         replacements.append(replacement)
         compound_count += 1
@@ -1865,6 +1895,9 @@ def generate_route_path(route_points: Sequence[Point], radius_m: float,
     if tail:
         points.extend(tail if not points else tail[1:])
     points = clean_polyline(points)
+    if within_run is not None and not all(map(within_run, points)):
+        raise PathGeometryError("The tool path would enter a KP range outside the deployment. "
+                                "Review the plough limits and tool configuration.")
     maximum, _integral, rms = path_offset_metrics(points, route, cancel)
 
     replacement_by_corner = {}
@@ -1898,6 +1931,10 @@ def generate_route_path(route_points: Sequence[Point], radius_m: float,
                         f"rejoin is possible at {replacement.solved_radius_m:g} "
                         "m radius. A wide minimum-radius recovery excursion "
                         f"rejoins the exact endpoint; vertex miss {miss:.2f} m.")
+                elif replacement.recovery and within_run is not None:
+                    message = (f"The {replacement.solved_radius_m:g} m-radius turn uses more "
+                               "of the planned run to reach its fixed endpoints. "
+                               f"The path passes {miss:.2f} m from this course change.")
                 elif replacement.recovery:
                     message = (
                         "The original rejoin window was too tight for a "

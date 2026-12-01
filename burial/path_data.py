@@ -11,8 +11,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from . import events, schema
 from . import tools as tools_mod
 
 # v2: reachability-guided RPL rejoin for relaxed clusters (feasible-corner
@@ -22,6 +25,7 @@ from . import tools as tools_mod
 # are accepted by route-adherence cost (adjustments honoured first) instead
 # of ladder order — fixes long route sections being crossed as one diagonal.
 ALGORITHM_VERSION = "3"
+PLOUGH_RUN_ALGORITHM_VERSION = "4"
 MODE_FILLET = "fillet"
 MODE_THROUGH = "through_ac"
 MODES = (MODE_FILLET, MODE_THROUGH)
@@ -32,6 +36,7 @@ MODE_LABELS = {
 
 DEFAULT_CONFIG = {
     "mode": MODE_FILLET,
+    "plough_sections_only": False,
     # 0 = report deviation but do not apply a hard corridor.
     "max_deviation_m": 0.0,
     "layback_id": "",
@@ -147,6 +152,7 @@ def config_from_plan(plan: Optional[Dict]) -> Dict:
         out["max_deviation_m"] = 0.0
     out["layback_id"] = str(out.get("layback_id") or "")
     out["generate_barge"] = bool(out.get("generate_barge"))
+    out["plough_sections_only"] = out.get("plough_sections_only") is True
     out["vessel_id"] = str(out.get("vessel_id") or "")
     out["radius_rules"] = sanitise_radius_rules(out.get("radius_rules"))
     out["adjustments"] = sanitise_adjustments(out.get("adjustments"))
@@ -193,15 +199,68 @@ def layback_profile_payload(row: Optional[Dict]) -> Dict:
     }
 
 
+@dataclass(frozen=True)
+class PloughLimits:
+    """Paired PLDN/PLUP stations in installation order."""
+
+    runs: Tuple[Tuple[float, float], ...] = ()
+    issue: str = ""
+
+    def fingerprint(self) -> str:
+        return digest([self.runs, self.issue])
+
+
+def planned_plough_limits(sections: Sequence[Dict], default_method: str,
+                          direction: int) -> PloughLimits:
+    """Read the same section partition and tool vocabulary as Plan Builder."""
+    spans = []
+    for section in sections:
+        try:
+            a, b = sorted((float(section["start_kp"]), float(section["end_kp"])))
+        except (KeyError, TypeError, ValueError):
+            return PloughLimits(issue="A plan section has an invalid KP. Review Plan Builder.")
+        if not math.isfinite(a) or not math.isfinite(b):
+            return PloughLimits(issue="A plan section has an invalid KP. Review Plan Builder.")
+        plough = (section.get("kind") == schema.SECTION_BURIAL
+                  and events.section_method(section, default_method) == schema.METHOD_PLOUGH)
+        if plough and (not section.get("start_event_id") or not section.get("end_event_id")):
+            return PloughLimits(issue=f"The plough section at KP {a:.3f} to {b:.3f} "
+                                "needs a PLDN and a PLUP in Plan Builder.")
+        if plough and b <= a:
+            return PloughLimits(issue=f"PLDN and PLUP coincide at KP {a:.3f}. Review Plan Builder.")
+        spans.append((a, b, plough))
+
+    runs = []
+    previous_end = plough_end = -math.inf
+    for a, b, plough in sorted(spans):
+        if a < (previous_end if plough else plough_end) - 1e-9:
+            return PloughLimits(issue=f"Planned sections overlap at KP {a:.3f}. "
+                                "Resolve the plough limits in Plan Builder.")
+        previous_end = max(previous_end, b)
+        if plough:
+            plough_end = b
+            runs.append((a, b))
+    if not runs:
+        return PloughLimits(issue="Plan a plough section with a PLDN and a PLUP in Plan Builder first.")
+    if direction < 0:
+        runs = [(b, a) for a, b in reversed(runs)]
+    return PloughLimits(tuple(runs))
+
+
+def algorithm_version(config: Dict) -> str:
+    return PLOUGH_RUN_ALGORITHM_VERSION if config.get("plough_sections_only") else ALGORITHM_VERSION
+
+
 def build_fingerprints(plan: Dict, route_fingerprint: str,
                        tool: Optional[Dict], config: Optional[Dict],
                        path_config: Dict,
                        layback_profile: Optional[Dict] = None,
                        depth_fingerprint: str = "",
-                       kp_path: str = "") -> Dict[str, str]:
+                       kp_path: str = "", plough_limits: Optional[PloughLimits] = None
+                       ) -> Dict[str, str]:
     radius_rules = sanitise_radius_rules(path_config.get("radius_rules"))
     tool_payload = {
-        "algorithm": ALGORITHM_VERSION,
+        "algorithm": algorithm_version(path_config),
         "route": route_fingerprint or "",
         "scope": [plan.get("scope_start_kp"), plan.get("scope_end_kp")],
         "direction": int(plan.get("direction") or 1),
@@ -227,6 +286,10 @@ def build_fingerprints(plan: Dict, route_fingerprint: str,
     # built along the stored line there are out of date.
     if kp_path:
         tool_payload["kp_path"] = kp_path
+    components = {}
+    if path_config.get("plough_sections_only"):
+        components["plough_limits"] = (plough_limits or PloughLimits()).fingerprint()
+        tool_payload.update(components)
     tool_fp = digest(tool_payload)
     barge_payload = {
         "tool_path": tool_fp,
@@ -235,7 +298,7 @@ def build_fingerprints(plan: Dict, route_fingerprint: str,
         "depth": depth_fingerprint if len(layback_points(layback_profile)) > 1
         else "",
     }
-    return {"tool": tool_fp, "barge": digest(barge_payload)}
+    return {"tool": tool_fp, "barge": digest(barge_payload), **components}
 
 
 def parse_json_field(row: Optional[Dict], name: str, default):
@@ -287,6 +350,22 @@ def parse_linestring_wkt(text: str) -> List[Tuple[float, float]]:
         except ValueError:
             return []
     return out
+
+
+def line_parts_wkt(parts: Sequence[Sequence[Tuple[float, float]]]) -> str:
+    lines = [linestring_wkt(points) for points in parts if len(points) >= 2]
+    if len(lines) < 2:
+        return lines[0] if lines else ""
+    return "MULTILINESTRING (" + ", ".join(line[line.index("("):] for line in lines) + ")"
+
+
+def lines_from_wkt(text: str) -> List[str]:
+    """Expose each stored run as a LineString for the existing map layers."""
+    raw = str(text or "").strip()
+    if raw.upper().startswith("MULTILINESTRING"):
+        return ["LINESTRING (" + coords + ")" for coords in re.findall(r"\(([^()]+)\)", raw)
+                if coords.strip(", ")]
+    return [raw] if raw.upper().startswith("LINESTRING") else []
 
 
 def effective_tool_and_config(plan: Dict, tools: Sequence[Dict]

@@ -637,8 +637,14 @@ Assessment behaviour untouched (test_rules_engine / test_rules_inputs). The inte
 - **Merging across a transition keeps the first section's tool** (travel
   order); moving a boundary re-applies tools by position, because
   overlap carry-over cannot choose between two parents.
-- **Installation Paths stay single-tool**: they use the default tool's
-  turning radius; a plan with other tool types asks for confirmation first.
+- **Installation Paths use the plan default tool configuration.** Whole-route
+  generation asks for confirmation on mixed-method plans. With planned plough
+  sections enabled, each paired PLDN and PLUP defines a separate solve in
+  installation order. A constrained approach can start farther back in the
+  same run. An infeasible run leaves the previous saved result available.
+  Tow tracks cover the periods when the plough is down. Older plugin versions
+  can edit the plan and generate whole-route paths. Use the updated plugin
+  to regenerate section-aware paths.
 
 ## Proposed post-lay operations with repeat or reverse passes
 
