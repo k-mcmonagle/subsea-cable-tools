@@ -162,6 +162,9 @@ class ImportRPLAlgorithm(SubseaCableAlgorithm):
         elif not profile.data_end_row:
             profile.data_end_row = grid.n_rows
         doc, parse_diags = iparser.parse(grid, profile)
+        if not auto_detected:
+            parse_diags.extend(idetect.mapping_warnings(
+                grid, profile, idetect.detect(grid).profile, doc))
 
         convert_diags = []
         if profile.coord_encoding == im.COORD_PROJECTED:
@@ -301,7 +304,7 @@ Imports an RPL workbook/CSV straight into the Cable Route Workbench in one step,
 
 - Scans worksheets and auto-detects the layout (alternating or flat rows), coordinate encoding (split degrees/minutes/hemisphere, combined DDM text, decimal degrees, or projected easting/northing with a stated CRS), units, and column mapping.
 - Alternatively accepts an import-profile JSON for fully repeatable batch runs; the confirmed profile is also returned as the PROFILE_JSON output.
-- Stated engineering values (KP, distances, bearing, slack, cable distances) are imported verbatim; only missing values are derived from geometry, and everything derived is recorded in the import audit.
+- Route KP accepts decimal values and km+metre stationing. Consistently decreasing KPs are imported in increasing order with each leg attached to its original endpoints. The audit records the reversal and the source fields for directional readings.
 - Errors block the import. Warnings are logged and, when accepted, recorded in the audit stored inside the workbench GeoPackage.
 - On failure nothing is left behind: spatial layers, registry rows, and audit entries from the failed attempt are removed.
 

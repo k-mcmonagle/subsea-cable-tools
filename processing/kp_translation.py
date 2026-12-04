@@ -5,24 +5,7 @@ import io
 import math
 import re
 
-
-def parse_kp(value):
-    """Finite decimal kilometres or conventional kilometre+metre notation."""
-    text = str(value).strip()
-    match = re.fullmatch(r"([+-]?\d+)\+(\d+(?:\.\d+)?)", text)
-    if match:
-        metres = float(match[2])
-        if metres >= 1000:
-            raise ValueError("Metres after '+' must be less than 1000")
-        value = abs(int(match[1])) + metres / 1000.0
-        return -value if match[1].startswith('-') else value
-    try:
-        value = float(text)
-    except (TypeError, ValueError):
-        raise ValueError("KP must be a number in kilometres") from None
-    if not math.isfinite(value):
-        raise ValueError("KP must be finite")
-    return value
+from ..rpl_import.model import parse_kp as parse_kp
 
 
 def _kp_heading(value, end=False):

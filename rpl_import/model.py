@@ -25,13 +25,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional
 
 #: Bump when parser/detection behaviour changes in a way that could alter
 #: imported values; stored in the commit audit for traceability.
-PARSER_VERSION = "1.0.0"
+PARSER_VERSION = "1.1.0"
 
 SEVERITY_ERROR = "error"
 SEVERITY_WARNING = "warning"
@@ -47,6 +48,7 @@ FLAT_ARRIVING = "arriving"
 FLAT_DEPARTING = "departing"
 
 COORD_SPLIT_DDM = "split_ddm"          # separate deg / decimal-minutes / hemisphere columns
+COORD_DECIMAL_HEMI = "decimal_hemi"    # decimal magnitude and a hemisphere column per axis
 COORD_DDM_TEXT = "ddm_text"            # one combined text column per axis
 COORD_DECIMAL_DEGREES = "decimal_degrees"
 COORD_PROJECTED = "projected"          # easting/northing + user-selected CRS
@@ -109,6 +111,7 @@ ALL_FIELDS = POINT_FIELDS + SEGMENT_FIELDS
 REQUIRED_COORD_FIELDS = {
     COORD_SPLIT_DDM: (PF_LAT_DEG, PF_LAT_MIN, PF_LAT_HEMI,
                       PF_LON_DEG, PF_LON_MIN, PF_LON_HEMI),
+    COORD_DECIMAL_HEMI: (PF_LAT_DEG, PF_LAT_HEMI, PF_LON_DEG, PF_LON_HEMI),
     COORD_DDM_TEXT: (PF_LAT_TEXT, PF_LON_TEXT),
     COORD_DECIMAL_DEGREES: (PF_LAT_TEXT, PF_LON_TEXT),
     COORD_PROJECTED: (PF_EASTING, PF_NORTHING),
@@ -182,6 +185,7 @@ class ImportSegment:
     territorial_water: str = ""
     eez: str = ""
     extras: Dict[str, object] = field(default_factory=dict)
+    source_bearing_deg: Optional[float] = None  # document bearing when the leg is reversed
 
 
 @dataclass
@@ -238,6 +242,7 @@ class ImportProfile:
     burial_unit: str = "m"
     slack_is_ratio: bool = False           # True: source slack is 1.02-style ratio
     header_signature: str = ""
+    target_burial_unit: str = ""           # if the target header differs from burial_unit
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)
@@ -291,6 +296,7 @@ RESERVED_FIELD_NAMES = {
     "fiberpair", "cabletype", "laydirection", "layvessel",
     "protectionmethod", "dateinstalled", "targetburialdepth", "burialdepth",
     "territorialwater", "eez",
+    "sourcebearing", "sourcecabledistcumulative",
 }
 
 
@@ -325,6 +331,27 @@ def to_km(value: Optional[float], unit: str) -> Optional[float]:
     if value is None:
         return None
     return value * _KM_PER.get(unit, 1.0)
+
+
+def parse_kp(value, unit: str = "km") -> float:
+    """Read a finite KP. In station notation the two parts are always km and m."""
+    text = str(value).strip()
+    station = re.fullmatch(r"([+-]?)(\d+)\s*\+\s*(\d+(?:\.\d+)?)", text)
+    if station:
+        metres = float(station[3])
+        if metres >= 1000:
+            raise ValueError("Metres after '+' must be less than 1000")
+        km = float(station[2]) + metres / 1000.0
+        if station[1] == "-":
+            km = -km
+    else:
+        try:
+            km = to_km(float(text), unit)
+        except ValueError:
+            raise ValueError("KP must be a number in kilometres") from None
+    if not math.isfinite(km):
+        raise ValueError("KP must be finite")
+    return km
 
 
 def to_m(value: Optional[float], unit: str) -> Optional[float]:

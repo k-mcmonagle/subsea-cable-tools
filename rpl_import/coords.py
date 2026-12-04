@@ -4,6 +4,7 @@
 Supported encodings:
 
 - split DDM: separate degrees / decimal-minutes / hemisphere cells;
+- decimal degrees with a separate N/S or E/W cell;
 - DDM text: one combined string per axis (``50° 12.345' N``, ``N 50 12.345``,
   ``50-12.345N`` …);
 - signed decimal degrees (numeric or text, optional hemisphere suffix).
@@ -193,6 +194,25 @@ def parse_decimal_degrees(value, axis: str) -> ParseResult:
     if abs(dd) > _AXIS_MAX[axis]:
         return None, R_OUT_OF_RANGE
     return dd, None
+
+
+def parse_decimal_hemi(value, hemi, axis: str) -> ParseResult:
+    """Unsigned decimal degrees with a required, axis-specific hemisphere."""
+    letter = str(hemi or "").strip().upper()
+    if letter not in _HEMI_SIGNS:
+        return None, R_BAD_HEMISPHERE
+    if letter not in _AXIS_HEMIS[axis]:
+        return None, R_WRONG_AXIS_HEMISPHERE
+    # Accept a redundant negative sign for S/W. A second hemisphere or a
+    # negative number next to N/E makes the source ambiguous.
+    if isinstance(value, str) and value.strip().upper().endswith(tuple(_HEMI_SIGNS)):
+        return None, R_UNRECOGNISED
+    number, reason = parse_decimal_degrees(value, axis)
+    if reason:
+        return None, reason
+    if number < 0 and _HEMI_SIGNS[letter] > 0:
+        return None, R_UNRECOGNISED
+    return abs(number) * _HEMI_SIGNS[letter], None
 
 
 # ---------------------------------------------------------------------------

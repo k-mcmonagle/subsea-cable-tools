@@ -15,21 +15,22 @@ recognised from content alone.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from . import coords as C
 from .model import (
-    COORD_DDM_TEXT, COORD_DECIMAL_DEGREES, COORD_SPLIT_DDM,
-    FLAT_ARRIVING, ImportProfile, LAYOUT_ALTERNATING, LAYOUT_FLAT,
+    COORD_DDM_TEXT, COORD_DECIMAL_DEGREES, COORD_DECIMAL_HEMI, COORD_SPLIT_DDM,
+    Diagnostic, FLAT_ARRIVING, ImportedRpl, ImportProfile, LAYOUT_ALTERNATING, LAYOUT_FLAT,
     PF_CABLE_DIST_CUM, PF_CHART_NO, PF_DEPTH, PF_DIST_CUM, PF_EVENT,
     PF_LAT_DEG, PF_LAT_HEMI, PF_LAT_MIN, PF_LAT_TEXT, PF_LON_DEG,
     PF_LON_HEMI, PF_LON_MIN, PF_LON_TEXT, PF_POS_NO, PF_REMARKS,
-    SF_BEARING, SF_BURIAL, SF_CABLE_CODE, SF_CABLE_DIST, SF_CABLE_TYPE,
+    SEVERITY_WARNING, SF_BEARING, SF_BURIAL, SF_CABLE_CODE, SF_CABLE_DIST, SF_CABLE_TYPE,
     SF_DATE_INSTALLED, SF_DIST, SF_EEZ, SF_FIBER_PAIR, SF_LAY_DIRECTION,
     SF_LAY_VESSEL, SF_PROTECTION, SF_SLACK, SF_TARGET_BURIAL, SF_TERRITORIAL,
-    header_signature, normalise_header_text,
+    header_signature, normalise_header_text, parse_kp,
 )
 from .parser import row_has_coords
 from .reader import SourceGrid
@@ -65,8 +66,7 @@ class _ColStats:
     lat_range: int = 0     # numeric with abs <= 90 (plausible latitude degrees)
     lon_range: int = 0     # numeric with abs <= 180 (plausible longitude degrees)
     minute_range: int = 0  # numeric with abs < 60 (plausible decimal minutes)
-    monotonic_pairs: int = 0
-    numeric_pairs: int = 0
+    stations: int = 0      # km+metre strings, valid only for cumulative distances
 
     @property
     def numeric_frac(self) -> float:
@@ -85,7 +85,6 @@ class _ColStats:
 
 def _column_stats(grid: SourceGrid, rows: List[int]) -> Dict[int, _ColStats]:
     stats: Dict[int, _ColStats] = {c: _ColStats() for c in range(1, grid.n_cols + 1)}
-    previous: Dict[int, float] = {}
     for row in rows:
         values = grid.row_values(row)
         for col in range(1, grid.n_cols + 1):
@@ -113,7 +112,11 @@ def _column_stats(grid: SourceGrid, rows: List[int]) -> Dict[int, _ColStats]:
                 try:
                     number = float(_strip_unit_symbols(text))
                 except ValueError:
+                    if _is_station(text):
+                        s.stations += 1
                     continue
+            if not math.isfinite(number):
+                continue
             s.numeric += 1
             if number == int(number):
                 s.integers += 1
@@ -125,11 +128,6 @@ def _column_stats(grid: SourceGrid, rows: List[int]) -> Dict[int, _ColStats]:
                 s.lon_range += 1
             if abs(number) < 60.0:
                 s.minute_range += 1
-            if col in previous:
-                s.numeric_pairs += 1
-                if number >= previous[col]:
-                    s.monotonic_pairs += 1
-            previous[col] = number
     return stats
 
 
@@ -137,6 +135,16 @@ def _strip_unit_symbols(text: str) -> str:
     """Bare numbers with a trailing unit symbol (``9°``, ``36.1115'``) count
     as numeric; full DDM strings still fail float() and stay text."""
     return text.replace(",", ".").rstrip("°º'′\"″ ").strip()
+
+
+def _is_station(text: str) -> bool:
+    if "+" not in text:
+        return False
+    try:
+        parse_kp(text.replace(",", "."))
+        return True
+    except ValueError:
+        return False
 
 
 def _cell_is_datalike(value) -> bool:
@@ -157,7 +165,7 @@ def _cell_is_datalike(value) -> bool:
         return True
     except ValueError:
         pass
-    return (C.parse_ddm_text(text, C.AXIS_LAT)[0] is not None
+    return (_is_station(text) or C.parse_ddm_text(text, C.AXIS_LAT)[0] is not None
             or C.parse_ddm_text(text, C.AXIS_LON)[0] is not None)
 
 
@@ -234,6 +242,17 @@ def _detect_coordinates(grid: SourceGrid, scan_rows: List[int],
 
     lat_hemis, lon_hemis = hemi_cols("lat"), hemi_cols("lon")
 
+    axis_header = {"lat": r"\blat", "lon": r"\b(?:lon|lng)"}
+
+    def coordinate_header_ok(col: int, axis: str) -> bool:
+        header = header_texts[col - 1]
+        if re.search(axis_header["lon" if axis == "lat" else "lat"], header):
+            return False
+        # A small position number or KP beside a decimal coordinate can look
+        # exactly like the extra integer degree column in a DDM triple.
+        return bool(re.search(axis_header[axis], header)) or not any(
+            re.search(pattern, header) for _, pattern, _, _ in _VOCAB)
+
     # -- split DDM: (deg, min) numeric columns beside a hemisphere column ----
     def split_for(hemi_col: int, axis: str,
                   exclude: frozenset = frozenset()) -> Optional[Tuple[int, int]]:
@@ -241,7 +260,7 @@ def _detect_coordinates(grid: SourceGrid, scan_rows: List[int],
                      (hemi_col + 1, hemi_col + 2)):  # hemi | deg | min
             candidates = [c for c in pair
                           if 1 <= c <= grid.n_cols and c not in exclude
-                          and stats[c].numeric_frac >= 0.8]
+                          and stats[c].numeric_frac >= 0.8 and coordinate_header_ok(c, axis)]
             if len(candidates) < 2:
                 continue
             deg_col, min_col = candidates[0], candidates[1]
@@ -287,6 +306,43 @@ def _detect_coordinates(grid: SourceGrid, scan_rows: List[int],
                 "Split degrees/decimal-minutes/hemisphere columns detected "
                 f"(hemisphere letters in columns {lat_hemi} and {lon_hemi}).")
             return COORD_SPLIT_DDM, mapping
+
+    # A decimal magnitude and its separate hemisphere form one coordinate.
+    # Prefer axis-labelled magnitudes. For unlabelled pairs require adjacent
+    # columns. Resolve both axes together so they cannot share a number.
+    if (only in (None, COORD_DECIMAL_HEMI) and len(lat_hemis) == len(lon_hemis) == 1
+            and coordinate_header_ok(lat_hemis[0], "lat")
+            and coordinate_header_ok(lon_hemis[0], "lon")):
+        lat_hemi, lon_hemi = lat_hemis[0], lon_hemis[0]
+
+        def magnitudes(axis, hemi):
+            for col, s in stats.items():
+                header = header_texts[col - 1]
+                named = bool(re.search(axis_header[axis], header))
+                adjacent = abs(col - hemi) == 1
+                if not (named or adjacent) or not coordinate_header_ok(col, axis):
+                    continue
+                if re.search(r"minute|\bmin\b|second|radian|\b(rad|sin|cos|tan)\b", header):
+                    continue
+                if (s.non_empty >= 2 and s.numeric_frac >= 0.8
+                        and s.mostly_within(s.lat_range if axis == "lat" else s.lon_range)):
+                    yield col, 2 * named + adjacent
+
+        lon_candidates = list(magnitudes("lon", lon_hemi))
+        pairs = [(a_score + b_score, a, b)
+                 for a, a_score in magnitudes("lat", lat_hemi)
+                 for b, b_score in lon_candidates if a != b]
+        if pairs:
+            top = max(score for score, _, _ in pairs)
+            best_pairs = [(a, b) for score, a, b in pairs if score == top]
+            if len(best_pairs) == 1:
+                lat_col, lon_col = best_pairs[0]
+                reasons["coordinates"] = (
+                    f"Decimal degrees in columns {lat_col} and {lon_col} with "
+                    f"N/S and E/W in columns {lat_hemi} and {lon_hemi}.")
+                return COORD_DECIMAL_HEMI, {
+                    PF_LAT_DEG: lat_col, PF_LAT_HEMI: lat_hemi,
+                    PF_LON_DEG: lon_col, PF_LON_HEMI: lon_hemi}
 
     # -- DDM text -------------------------------------------------------------
     ddm_lat_cols = ddm_lon_cols = []
@@ -485,17 +541,17 @@ _VOCAB: List[Tuple[str, str, Optional[bool], str]] = [
     (SF_PROTECTION, r"protect|burial\s*method|install(ation)?\s*method", None,
      "protection-method header"),
     (SF_DATE_INSTALLED, r"date", None, "date header"),
-    (SF_TARGET_BURIAL, r"target.*burial|burial.*target|target.*dob", None,
+    (SF_TARGET_BURIAL, r"target.*(burial|dob)|(burial|dob).*target", None,
      "target-burial header"),
     (SF_BURIAL, r"burial|\bdob\b|depth\s*of\s*burial", None, "burial header"),
     (SF_TERRITORIAL, r"territorial|12\s*nm", None, "territorial-water header"),
     (SF_EEZ, r"\beez\b|exclusive\s*econ", None, "EEZ header"),
     # distance family — cable group first (more specific), then route/plain
-    (PF_CABLE_DIST_CUM, r"cable.*(cum|total|kp)|(cum|total).*cable", True,
+    (PF_CABLE_DIST_CUM, r"cable.*(cum|total|kp|chainage)|(cum|total|kp|chainage).*cable", True,
      "cumulative cable distance header"),
     (SF_CABLE_DIST, r"cable.*(dist|between|span|leg)", True,
      "cable span distance header"),
-    (PF_DIST_CUM, r"(cum|total)\w*\s*(dist)?|\bkp\b|route\s*(dist)?.*(cum|total)", False,
+    (PF_DIST_CUM, r"(cum|total)\w*\s*(dist)?|\b(r?kp|chainage)\b|route\s*(dist)?.*(cum|total)", False,
      "cumulative route distance header"),
     (SF_DIST, r"dist(ance)?\s*(between|span|leg)?|\bspan\b|\bleg\b", False,
      "span distance header"),
@@ -512,8 +568,11 @@ def _map_remaining_columns(grid: SourceGrid, header_texts: List[str],
     def content_ok(field_key: str, col: int) -> bool:
         s = stats.get(col, _ColStats())
         if field_key in (PF_DIST_CUM, PF_CABLE_DIST_CUM):
-            return s.numeric_frac >= 0.7 and (
-                s.numeric_pairs == 0 or s.monotonic_pairs / s.numeric_pairs >= 0.7)
+            # A named KP column belongs in validation even when the values
+            # reverse direction or contain mistakes. Dropping it loses the datum.
+            if re.search(r"\b(r?kp|chainage)\b", header_texts[col - 1]):
+                return True
+            return s.non_empty > 0 and (s.numeric + s.stations) / s.non_empty >= 0.7
         if field_key in (SF_DIST, SF_CABLE_DIST):
             return s.numeric_frac >= 0.7 and s.min_val >= 0
         if field_key == SF_BEARING:
@@ -547,15 +606,15 @@ def _map_remaining_columns(grid: SourceGrid, header_texts: List[str],
             if re.search(r"cum|total|\bkp\b", header):
                 score -= 40
         if field_key in (PF_DIST_CUM, PF_CABLE_DIST_CUM):
-            if re.search(r"cum|total|\bkp\b", header):
+            if re.search(r"\b(r?kp|chainage)\b", header):
+                score += 60
+            elif re.search(r"cum|total", header):
                 score += 40
             if re.search(r"between|span|\bleg\b", header):
                 score -= 40
         if field_key == PF_DEPTH:
             if re.search(r"approx|water|\bwd\b", header):
                 score += 30
-            if re.search(r"burial|\bdob\b", header):
-                score -= 40
         return score
 
     for field_key, pattern, cable_context, why in _VOCAB:
@@ -568,6 +627,8 @@ def _map_remaining_columns(grid: SourceGrid, header_texts: List[str],
                 continue
             header = header_texts[col - 1] if col <= len(header_texts) else ""
             if not header or not re.search(pattern, header):
+                continue
+            if field_key == PF_DEPTH and re.search(r"burial|\bdob\b|\btarget\b", header):
                 continue
             has_cable = bool(re.search(r"cable", header))
             if cable_context is True and not has_cable:
@@ -639,6 +700,14 @@ def _detect_units(header_texts: List[str], profile: ImportProfile,
     if depth_unit:
         profile.depth_unit = depth_unit
         reasons["depth_unit"] = f"Header states depth in {depth_unit}."
+    target = unit_of(profile.mapping.get(SF_TARGET_BURIAL), ("m", "ft"))
+    actual = unit_of(profile.mapping.get(SF_BURIAL), ("m", "ft"))
+    if actual or target:
+        profile.burial_unit = actual or target
+        reasons["burial_unit"] = f"Burial depths are in {profile.burial_unit}."
+        if target and target != profile.burial_unit:
+            profile.target_burial_unit = target
+            reasons["target_burial_unit"] = f"Target burial depth is in {target}."
 
 
 # ---------------------------------------------------------------------------
@@ -750,3 +819,45 @@ def score_sheets(grids: List[SourceGrid]) -> List[DetectionResult]:
     results = [detect(grid) for grid in grids]
     results.sort(key=lambda r: (r.position_count, r.confidence), reverse=True)
     return results
+
+
+def mapping_warnings(grid: SourceGrid, profile: ImportProfile, detected: ImportProfile,
+                     doc: ImportedRpl) -> List[Diagnostic]:
+    """Surface conflicting source evidence when a manual or saved mapping is in use."""
+    out = []
+    source, selected = detected.mapping, profile.mapping
+    kp_col = source.get(PF_DIST_CUM)
+    if kp_col and PF_DIST_CUM not in selected:
+        out.append(Diagnostic(
+            "rpl_import.mapping.unused_kp", SEVERITY_WARNING,
+            f"Column {kp_col} was detected as route KP. This mapping omits it, so "
+            "the imported route will be measured from KP 0 at the first position.",
+            sheet=grid.sheet, column=kp_col, field=PF_DIST_CUM))
+    depth_col = selected.get(PF_DEPTH)
+    if depth_col and depth_col in (source.get(SF_TARGET_BURIAL), source.get(SF_BURIAL)):
+        out.append(Diagnostic(
+            "rpl_import.mapping.burial_as_depth", SEVERITY_WARNING,
+            f"This mapping uses burial column {depth_col} as water depth. "
+            "Check the depth and burial assignments.",
+            sheet=grid.sheet, column=depth_col, field=PF_DEPTH))
+    if (profile.coord_encoding == COORD_DECIMAL_DEGREES
+            and detected.coord_encoding == COORD_DECIMAL_HEMI):
+        for axis, field, magnitude, hemi in (
+                ("lat", PF_LAT_TEXT, PF_LAT_DEG, PF_LAT_HEMI),
+                ("lon", PF_LON_TEXT, PF_LON_DEG, PF_LON_HEMI)):
+            if selected.get(field) != source[magnitude]:
+                continue
+            for point in doc.points:
+                row = point.source_row
+                letter = grid.cell(row, source[hemi])
+                expected, _ = C.parse_decimal_hemi(grid.cell(row, source[magnitude]), letter, axis)
+                actual = getattr(point, axis)
+                if actual is not None and expected is not None and actual != expected:
+                    out.append(Diagnostic(
+                        "rpl_import.mapping.ignored_hemisphere", SEVERITY_WARNING,
+                        f"The mapped {axis} is {actual:g}° but column {source[hemi]} "
+                        f"states {str(letter).strip()} ({expected:g}°). Select decimal degrees "
+                        "with separate N/S and E/W columns to use the hemisphere.",
+                        sheet=grid.sheet, row=row, column=source[hemi], field=field))
+                    break
+    return out

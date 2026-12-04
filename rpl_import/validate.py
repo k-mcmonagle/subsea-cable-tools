@@ -182,12 +182,17 @@ def _check_spans(doc, dist_fn, bear_fn, add) -> None:
                     f"the computed geodesic {computed_km:.3f} km "
                     f"(Δ {diff:.3f} km).", row=seg.source_row, field="dist")
 
-        if (seg.bearing_deg is not None and computed_km >= BEARING_MIN_SPAN_KM):
-            computed_bearing = bear_fn(a.lat, a.lon, b.lat, b.lon)
-            delta = circular_diff_deg(seg.bearing_deg, computed_bearing)
+        stated_bearing = seg.bearing_deg
+        origin, destination = a, b
+        if seg.source_bearing_deg is not None:
+            stated_bearing = seg.source_bearing_deg
+            origin, destination = b, a
+        if stated_bearing is not None and computed_km >= BEARING_MIN_SPAN_KM:
+            computed_bearing = bear_fn(origin.lat, origin.lon, destination.lat, destination.lon)
+            delta = circular_diff_deg(stated_bearing, computed_bearing)
             if delta > BEARING_TOL_DEG:
                 add("rpl_import.bearing_mismatch", SEVERITY_WARNING,
-                    f"Stated bearing {seg.bearing_deg:.1f}° differs from the "
+                    f"Stated bearing {stated_bearing:.1f}° differs from the "
                     f"computed {computed_bearing:.1f}° (Δ {delta:.1f}°).",
                     row=seg.source_row, field="bearing")
 
@@ -221,6 +226,10 @@ def _check_cumulative(doc, add) -> None:
         for i in range(n):
             a, b, seg = points[i], points[i + 1], segments[i]
             start, end = getattr(a, attr), getattr(b, attr)
+            if attr == "cable_dist_cum_km" and "SourceCableDistCumulative" in a.extras:
+                # The document counter on a reversed leg runs from b to a.
+                start = b.extras.get("SourceCableDistCumulative")
+                end = a.extras["SourceCableDistCumulative"]
             span = getattr(seg, seg_attr)
             if None in (start, end, span):
                 continue

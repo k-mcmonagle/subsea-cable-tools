@@ -92,6 +92,7 @@ _FIELD_LABELS = [
 
 _ENCODINGS = [
     (im.COORD_SPLIT_DDM, "Degrees / minutes / hemisphere columns"),
+    (im.COORD_DECIMAL_HEMI, "Decimal degrees with separate N/S and E/W columns"),
     (im.COORD_DDM_TEXT, "Combined degrees-minutes text"),
     (im.COORD_DECIMAL_DEGREES, "Signed decimal degrees"),
     (im.COORD_PROJECTED, "Projected easting / northing"),
@@ -1037,7 +1038,10 @@ class _ReviewPage(QWizardPage):
         try:
             from ..kp_datum import check_position_kps
             check = check_position_kps([(p.lon, p.lat, p.dist_cum_km) for p in doc.points])
-            if check.compared >= 2:
+            if doc.start_kp_km() is None and any(p.dist_cum_km is not None for p in doc.points):
+                bits.append("The start KP will be calculated from the first stated KP "
+                            "and the leg distances leading to it.")
+            elif check.compared >= 2:
                 colour = {"ok": "#2e7d32", "info": "#1f77b4", "warn": "#d32f2f"}.get(check.level, "#333")
                 bits.append(f"<span style='color:{colour}'>KP check: {check.summary()}</span>")
         except Exception:
@@ -1053,9 +1057,8 @@ class _ReviewPage(QWizardPage):
             bits.append(f"Stated cable length {stated_cable:.3f} km.")
         kind = wiz.source_page.kind_combo.currentData()
         mode = wiz.source_page.slack_combo.currentData() or default_slack_mode(kind)
-        bits.append("Stated values are imported verbatim; QGIS-computed "
-                    "values are used only for the comparisons above. Future "
-                    "edits will %s." % (
+        bits.append("Missing distances and bearings are calculated on import. "
+                    "Future edits will %s." % (
                         "hold slack and recompute cable distance"
                         if mode == "hold_slack" else
                         "hold cable distance and recompute slack"))
@@ -1132,6 +1135,7 @@ class RplImportWizard(QWizard):
         self.path: str = ""
         self.scan_results: List[idetect.DetectionResult] = []
         self.profile: ImportProfile = ImportProfile()
+        self.detected_profile: Optional[ImportProfile] = None
         self.header_texts: List[str] = []
         self.detection_reasons: Dict[str, str] = {}
         self.grid: Optional[ireader.SourceGrid] = None
@@ -1178,7 +1182,8 @@ class RplImportWizard(QWizard):
         self.grid = ireader.load_grid(self.path, sheet=(
             self.profile.sheet if ireader.is_excel(self.path) else None))
         result = idetect.detect(self.grid)
-        self.profile = result.profile
+        self.detected_profile = result.profile
+        self.profile = ImportProfile.from_json(result.profile.to_json())
         self.header_texts = result.header_texts
         self.detection_reasons = dict(result.reasons)
 
@@ -1187,6 +1192,9 @@ class RplImportWizard(QWizard):
         if self.grid is None:
             self.load_full_grid()
         self.doc, self.parse_diags = iparser.parse(self.grid, self.profile)
+        if self.detected_profile is not None:
+            self.parse_diags.extend(idetect.mapping_warnings(
+                self.grid, self.profile, self.detected_profile, self.doc))
         self.convert_diags = []
         if self.profile.coord_encoding == im.COORD_PROJECTED:
             from qgis.core import QgsProject

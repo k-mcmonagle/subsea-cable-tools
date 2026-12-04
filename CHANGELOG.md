@@ -55,6 +55,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Import RPL** handles routes listed in decreasing KP order, kilometre-plus-metre KPs, and decimal coordinates with separate N/S and E/W columns. Burial targets and water depths import into their own fields.
 - **Burial Planner — shared edits:** the planner checks for intervening changes before saving section edits, generation results and tool configurations, and keeps tool dialog entries available if a save is cancelled.
 - **Burial Planner — CSV export:** planner CSV files identify their UTF-8 encoding for spreadsheet readers and use plain “to” for generated KP moves and target-depth ranges in the sections export.
 - **Route Comments — duplicate labels:** reopening a project repairs affected plugin-generated label rules, including when an earlier plugin reapplied the style after a previous repair.

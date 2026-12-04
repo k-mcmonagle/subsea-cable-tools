@@ -331,6 +331,126 @@ def test_decimal_degrees_detection() -> bool:
     return _result("signed decimal degrees behind lat/lon headers", ok)
 
 
+def test_decimal_magnitudes_with_hemisphere_columns() -> bool:
+    # Position and KP are plausible degree/minute magnitudes too.
+    header = ["Pos", "Latitude", "N/S", "Longitude", "E/W", "KP", "Depth"]
+    body = [[1, 50.12, "N", 1.27, "w", 12, 15],
+            [2, 50.13, "S", 1.26, "E", 13, 16]]
+    ok = C.parse_decimal_hemi(-50.12, "S", C.AXIS_LAT) == (-50.12, None)
+    ok &= C.parse_decimal_hemi(-50.12, "N", C.AXIS_LAT)[1] is not None
+    for order in ((0, 1, 2, 3, 4, 5, 6), (0, 2, 1, 4, 3, 5, 6),
+                  (0, 1, 3, 2, 4, 5, 6)):
+        rows = [[row[c] for c in order] for row in [header] + body]
+        grid = R.SourceGrid("RPL", rows, len(header))
+        profile = D.detect(grid).profile
+        mapping = D.detect_coordinate_columns(grid, M.COORD_DECIMAL_HEMI)
+        ok &= profile.coord_encoding == M.COORD_DECIMAL_HEMI
+        ok &= mapping == {field: order.index(i) + 1 for i, field in
+                          enumerate((M.PF_LAT_DEG, M.PF_LAT_HEMI, M.PF_LON_DEG, M.PF_LON_HEMI), 1)}
+        doc, diags = P.parse(grid, M.ImportProfile.from_json(profile.to_json()))
+        ok &= [(p.lat, p.lon) for p in doc.points] == [(50.12, -1.27), (-50.13, 1.26)]
+        ok &= not M.has_errors(diags)
+        for bad in ("N", None, "unknown"):
+            rows[1][order.index(4)] = bad
+            _, diags = P.parse(grid, profile)
+            ok &= any(d.row == 2 and d.rule_id == "rpl_import.point.invalid_coordinates" for d in diags)
+    return _result("decimal degrees use the separate hemisphere on every row and axis", ok)
+
+
+def test_kp_stationing_and_units() -> bool:
+    rows = [["Lat", "Lon", "KP (m)", "Cable KP (nm)", "Depth"],
+            [50, -1, "-0+500", "100+000", "1+500"],
+            [50.01, -1, 500, "101+125.5", 20],
+            [50.02, -1, "1+250", 60, 30],
+            [50.03, -1, "1+1000", "102+250", 40]]
+    grid = R.SourceGrid("RPL", rows, len(rows[0]))
+    profile = D.detect(grid).profile
+    doc, diags = P.parse(grid, profile)
+    ok = profile.mapping.get(M.PF_DIST_CUM) == 3 and profile.mapping.get(M.PF_CABLE_DIST_CUM) == 4
+    ok &= [p.dist_cum_km for p in doc.points] == [-0.5, 0.5, 1.25, None]
+    ok &= [p.cable_dist_cum_km for p in doc.points] == [100, 101.1255, M.to_km(60, "nm"), 102.25]
+    ok &= doc.points[0].depth_m is None
+    ok &= [(d.row, d.field) for d in diags if d.rule_id == "rpl_import.cell.not_numeric"] == [
+        (2, M.PF_DEPTH), (5, M.PF_DIST_CUM)]
+    return _result("km+metre stationing is explicit, plain numbers use source units", ok)
+
+
+def test_descending_kps_keep_source_rows_and_legs() -> bool:
+    rows = [["Pos", "Lat", "Lon", "KP", "Cable KP", "Bearing", "Cable Type"],
+            [3, 50.02, -1, 302.224, 12.4, None, None],
+            [None, None, None, None, None, 180, "outer"],
+            [2, 50.01, -1, 301.112, 11.2, None, None],
+            [None, None, None, None, None, 180, "inner"],
+            [1, 50, -1, 300, 10, None, None]]
+    grid = R.SourceGrid("RPL", rows, len(rows[0]))
+    profile = D.detect(grid).profile
+    doc, diags = P.parse(grid, profile)
+    ok = [(p.seq, p.pos_no, p.source_row, p.dist_cum_km) for p in doc.points] == [
+        (0, 1, 6, 300), (1, 2, 4, 301.112), (2, 3, 2, 302.224)]
+    ok &= [(s.seq, s.source_row, s.cable_type, s.source_bearing_deg) for s in doc.segments] == [
+        (0, 5, "inner", 180), (1, 3, "outer", 180)]
+    ok &= [p.cable_dist_cum_km for p in doc.points] == [10, 11.2, 12.4]
+    ok &= any(d.rule_id == "rpl_import.kp.reversed" for d in diags)
+    ok &= not [d for d in V.validate(doc) if d.severity != M.SEVERITY_INFO]
+    # A counter measured from the other end keeps its own readings as evidence.
+    rows[1][4], rows[3][4], rows[5][4] = 10, 11, 12.5
+    doc, diags = P.parse(grid, profile)
+    ok &= [p.cable_dist_cum_km for p in doc.points] == [10, 11.5, 12.5]
+    ok &= [p.extras.get("SourceCableDistCumulative") for p in doc.points] == [12.5, 11, 10]
+    ok &= any(d.rule_id == "rpl_import.cable_cum.reversed" for d in diags)
+    rows[5][4] = None
+    sparse, diags = P.parse(grid, profile)
+    ok &= not M.has_errors(diags)
+    ok &= [p.extras.get("SourceCableDistCumulative") for p in sparse.points] == [None, 11, 10]
+    # A change of direction is a validation finding, never a reason to sort rows by KP.
+    rows[3][3] = 299
+    doc, diags = P.parse(grid, D.detect(grid).profile)
+    ok &= [p.dist_cum_km for p in doc.points] == [302.224, 299, 300]
+    ok &= any(d.rule_id == "rpl_import.kp.non_monotonic" for d in V.validate(doc))
+    return _result("B–A sheets preserve position and span identity in increasing KP order", ok)
+
+
+def test_burial_headers_never_fill_water_depth() -> bool:
+    headers = ["Lat", "Lon", "Target Burial Depth (ft)", "Depth of Burial (ft)"]
+    body = [[50, -1, None, None], [50.01, -1, 5, 3]]
+    ok = True
+    for water_col in (False, True):
+        rows = [headers + (["Approx Depth (m)"] if water_col else [])]
+        rows += [row + ([45] if water_col else []) for row in body]
+        grid = R.SourceGrid("RPL", rows, len(rows[0]))
+        profile = D.detect(grid).profile
+        doc, diags = P.parse(grid, profile)
+        ok &= profile.mapping.get(M.PF_DEPTH) == (5 if water_col else None)
+        ok &= [p.depth_m for p in doc.points] == ([45, 45] if water_col else [None, None])
+        ok &= doc.segments[0].target_burial_depth_m == M.to_m(5, "ft")
+        ok &= doc.segments[0].burial_depth_m == M.to_m(3, "ft")
+        ok &= not M.has_errors(diags)
+    rows[0][3] = "Depth of Burial (m)"
+    profile = D.detect(grid).profile
+    doc, _ = P.parse(grid, profile)
+    ok &= doc.segments[0].target_burial_depth_m == M.to_m(5, "ft")
+    ok &= doc.segments[0].burial_depth_m == 3
+    return _result("water depth, target burial and actual burial stay separate", ok)
+
+
+def test_manual_profile_conflicts_are_reported() -> bool:
+    rows = [["Latitude", "N/S", "Longitude", "E/W", "KP", "Target Burial Depth"],
+            [50, "N", 1.27, "W", "100+000", 1.5],
+            [50.01, "N", 1.27, "W", "101+112", 2.0]]
+    grid = R.SourceGrid("RPL", rows, len(rows[0]))
+    detected = D.detect(grid).profile
+    old = M.ImportProfile(data_start_row=2, data_end_row=3, layout=M.LAYOUT_FLAT,
+                          coord_encoding=M.COORD_DECIMAL_DEGREES,
+                          mapping={M.PF_LAT_TEXT: 1, M.PF_LON_TEXT: 3, M.PF_DEPTH: 6})
+    doc, _ = P.parse(grid, old)
+    warnings = D.mapping_warnings(grid, old, detected, doc)
+    ok = {(w.field, w.column, w.row) for w in warnings} == {
+        (M.PF_DIST_CUM, 5, None), (M.PF_DEPTH, 6, None), (M.PF_LON_TEXT, 4, 2)}
+    correct, _ = P.parse(grid, detected)
+    ok &= not D.mapping_warnings(grid, detected, detected, correct)
+    return _result("old mappings flag dropped KPs, ignored hemisphere and burial used as depth", ok)
+
+
 def test_grouped_headers_prefer_split_coordinates() -> bool:
     rows = [
         ["Pos", "Event", "Latitude", None, None, "Longitude", None, None,
@@ -949,6 +1069,11 @@ def run_all() -> List[bool]:
         test_flat_csv_ddm_text_arriving(),
         test_flat_departing_semantics(),
         test_decimal_degrees_detection(),
+        test_decimal_magnitudes_with_hemisphere_columns(),
+        test_kp_stationing_and_units(),
+        test_descending_kps_keep_source_rows_and_legs(),
+        test_burial_headers_never_fill_water_depth(),
+        test_manual_profile_conflicts_are_reported(),
         test_grouped_headers_prefer_split_coordinates(),
         test_split_ddm_survives_footer_contamination(),
         test_decimal_fallback_prefers_true_decimal_columns(),

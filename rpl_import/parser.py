@@ -16,6 +16,8 @@ Source-row integrity rules (the core fix over the legacy importer):
   ``None``; it never terminates the table or zeroes the value.
 - The user-confirmed data range is authoritative. Blank rows inside it are
   reported; rows outside it are never read.
+- A consistently descending route KP is put into Workbench order after
+  source rows have been paired, so each span stays with its endpoints.
 
 Projected coordinates: the pure parser stores raw easting/northing in
 ``point.extras`` and leaves lat/lon ``None``; the QGIS commit layer runs the
@@ -28,7 +30,7 @@ from typing import Dict, List, Optional, Tuple
 
 from . import coords as C
 from .model import (
-    COORD_DDM_TEXT, COORD_DECIMAL_DEGREES, COORD_PROJECTED, COORD_SPLIT_DDM,
+    COORD_DDM_TEXT, COORD_DECIMAL_DEGREES, COORD_DECIMAL_HEMI, COORD_PROJECTED, COORD_SPLIT_DDM,
     Diagnostic, FLAT_ARRIVING, ImportedRpl, ImportPoint, ImportProfile,
     ImportSegment, LAYOUT_ALTERNATING, LAYOUT_FLAT,
     PF_CABLE_DIST_CUM, PF_CHART_NO, PF_DEPTH, PF_DIST_CUM, PF_EASTING,
@@ -38,7 +40,7 @@ from .model import (
     SF_BEARING, SF_BURIAL, SF_CABLE_CODE, SF_CABLE_DIST, SF_CABLE_TYPE,
     SF_DATE_INSTALLED, SF_DIST, SF_EEZ, SF_FIBER_PAIR, SF_LAY_DIRECTION,
     SF_LAY_VESSEL, SF_PROTECTION, SF_SLACK, SF_TARGET_BURIAL, SF_TERRITORIAL,
-    extra_field_name, slack_to_percent, to_km, to_m,
+    extra_field_name, parse_kp, slack_to_percent, to_km, to_m,
 )
 from .reader import SourceGrid
 
@@ -58,17 +60,17 @@ def _cell_text(value) -> str:
     return "" if text.lower() in ("none", "nan") else text
 
 
-def _cell_float(value) -> Tuple[Optional[float], bool]:
+def _cell_float(value, kp_unit: Optional[str] = None) -> Tuple[Optional[float], bool]:
     """(value, ok). ok is False only when a non-empty cell fails to convert."""
     if value is None or (isinstance(value, str) and not value.strip()):
         return None, True
     if isinstance(value, bool):
         return None, False
-    if isinstance(value, (int, float)):
+    if kp_unit is None and isinstance(value, (int, float)):
         return float(value), True
     text = str(value).strip().replace(",", ".")
     try:
-        return float(text), True
+        return (parse_kp(text, kp_unit) if kp_unit is not None else float(text)), True
     except ValueError:
         return None, False
 
@@ -88,6 +90,9 @@ def parse_point_coords(row_values: List[object], profile: ImportProfile
             cell(PF_LAT_DEG), cell(PF_LAT_MIN), cell(PF_LAT_HEMI), C.AXIS_LAT)
         lon, r2 = C.parse_split_ddm(
             cell(PF_LON_DEG), cell(PF_LON_MIN), cell(PF_LON_HEMI), C.AXIS_LON)
+    elif encoding == COORD_DECIMAL_HEMI:
+        lat, r1 = C.parse_decimal_hemi(cell(PF_LAT_DEG), cell(PF_LAT_HEMI), C.AXIS_LAT)
+        lon, r2 = C.parse_decimal_hemi(cell(PF_LON_DEG), cell(PF_LON_HEMI), C.AXIS_LON)
     elif encoding == COORD_DDM_TEXT:
         lat, r1 = C.parse_ddm_text(cell(PF_LAT_TEXT), C.AXIS_LAT)
         lon, r2 = C.parse_ddm_text(cell(PF_LON_TEXT), C.AXIS_LON)
@@ -143,8 +148,8 @@ class _RowReader:
     def text(self, field_key: str) -> str:
         return _cell_text(self.raw(field_key))
 
-    def number(self, field_key: str) -> Optional[float]:
-        value, ok = _cell_float(self.raw(field_key))
+    def number(self, field_key: str, kp_unit: Optional[str] = None) -> Optional[float]:
+        value, ok = _cell_float(self.raw(field_key), kp_unit)
         if not ok:
             col = self.profile.mapping.get(field_key)
             self.diagnostics.append(Diagnostic(
@@ -246,9 +251,8 @@ def _read_point(reader: _RowReader, seq: int, profile: ImportProfile,
     point.event = reader.text(PF_EVENT)
     point.remarks = reader.text(PF_REMARKS)
     point.chart_no = reader.text(PF_CHART_NO)
-    point.dist_cum_km = to_km(reader.number(PF_DIST_CUM), profile.distance_unit)
-    point.cable_dist_cum_km = to_km(
-        reader.number(PF_CABLE_DIST_CUM), profile.cable_distance_unit)
+    point.dist_cum_km = reader.number(PF_DIST_CUM, profile.distance_unit)
+    point.cable_dist_cum_km = reader.number(PF_CABLE_DIST_CUM, profile.cable_distance_unit)
     point.depth_m = to_m(reader.number(PF_DEPTH), profile.depth_unit)
     point.extras.update(_collect_extras(reader, extras_plan))
     return point
@@ -261,7 +265,8 @@ def _read_segment(reader: _RowReader, seq: int, profile: ImportProfile,
     seg.dist_km = to_km(reader.number(SF_DIST), profile.distance_unit)
     seg.slack_pct = slack_to_percent(reader.number(SF_SLACK), profile.slack_is_ratio)
     seg.cable_dist_km = to_km(reader.number(SF_CABLE_DIST), profile.cable_distance_unit)
-    seg.target_burial_depth_m = to_m(reader.number(SF_TARGET_BURIAL), profile.burial_unit)
+    seg.target_burial_depth_m = to_m(reader.number(SF_TARGET_BURIAL),
+                                     profile.target_burial_unit or profile.burial_unit)
     seg.burial_depth_m = to_m(reader.number(SF_BURIAL), profile.burial_unit)
     seg.date_installed = reader.text(SF_DATE_INSTALLED)
     for field_key, attr in _SEG_TEXT_FIELDS.items():
@@ -311,7 +316,59 @@ def parse(grid: SourceGrid, profile: ImportProfile
             severity=SEVERITY_ERROR,
             message=f"Unknown layout '{profile.layout}'.",
             sheet=grid.sheet))
+    _orient_by_route_kp(doc, diagnostics)
     return doc, diagnostics
+
+
+def _decreasing(values) -> bool:
+    stated = [value for value in values if value is not None]
+    return (len(stated) >= 2 and stated[0] > stated[-1]
+            and all(a >= b for a, b in zip(stated, stated[1:])))
+
+
+def _orient_by_route_kp(doc: ImportedRpl, diagnostics: List[Diagnostic]) -> None:
+    if not _decreasing(p.dist_cum_km for p in doc.points):
+        return
+    doc.points.reverse()
+    doc.segments.reverse()
+    for index, point in enumerate(doc.points):
+        point.seq = index
+    for index, segment in enumerate(doc.segments):
+        segment.seq = index
+        # The forward geodesic bearing at the other endpoint need not be
+        # the document bearing + 180°. Keep the original and derive the new
+        # forward bearing from the oriented geometry during reconciliation.
+        segment.source_bearing_deg = segment.bearing_deg
+        segment.bearing_deg = None
+    diagnostics.append(Diagnostic(
+        rule_id="rpl_import.kp.reversed", severity=SEVERITY_INFO, sheet=doc.sheet,
+        row=doc.points[0].source_row, field=PF_DIST_CUM,
+        message=("The source lists positions in decreasing KP order. The route starts "
+                 f"at source row {doc.points[0].source_row} and follows increasing KP. "
+                 "Each leg keeps its span attributes. Original bearings are kept in "
+                 "SourceBearing and forward bearings are measured in route order.")))
+
+    # Some B–A sheets count paid-out cable upwards while route KP counts down.
+    # Reflect that counter about its endpoints to keep the same range and
+    # per-leg cable lengths on the Workbench's increasing cable axis.
+    if _decreasing(p.cable_dist_cum_km for p in doc.points):
+        high = doc.points[0].cable_dist_cum_km
+        low = doc.points[-1].cable_dist_cum_km
+        for point in doc.points:
+            value = point.cable_dist_cum_km
+            if value is not None:
+                point.extras["SourceCableDistCumulative"] = value
+                # A missing endpoint needs cable span lengths, which may only
+                # become available during QGIS reconciliation.
+                point.cable_dist_cum_km = (
+                    low + (high - value) if low is not None and high is not None else None)
+        diagnostics.append(Diagnostic(
+            rule_id="rpl_import.cable_cum.reversed", severity=SEVERITY_INFO,
+            sheet=doc.sheet, field=PF_CABLE_DIST_CUM,
+            message=("Cable distance counts from the opposite end to route KP. "
+                     "The Workbench measures cable distance in route order and fills "
+                     "missing endpoint readings from cable span lengths. "
+                     "SourceCableDistCumulative keeps the document readings.")))
 
 
 def _parse_alternating(grid: SourceGrid, profile: ImportProfile,

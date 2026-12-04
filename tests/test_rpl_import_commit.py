@@ -88,6 +88,21 @@ def test_reconcile_preserves_stated_and_fills_missing() -> bool:
     ok = ok and model.points[2].dist_cum_km is not None
     ok = ok and report.derived_dist == 1 and report.derived_cumulative
     ok = ok and report.derived_bearing >= 1
+    # The low-KP endpoint of a reversed list can be blank. An interior
+    # station anchors the route even when it is not the first position.
+    model.points[0].dist_cum_km = None
+    model.points[1].dist_cum_km = 101.112
+    reconcile_model(model, da)
+    ok = ok and abs(model.start_kp_km() - 100.0) < 1e-9
+    # Opposing source cable counter with the high endpoint missing. Its
+    # nearest reading and the first leg supply the missing cable datum.
+    for point in model.points:
+        point.cable_dist_cum_km = None
+    model.points[1].attrs["SourceCableDistCumulative"] = 11
+    model.points[2].attrs["SourceCableDistCumulative"] = 10
+    reconcile_model(model, da)
+    ok = ok and abs(model.points[0].cable_dist_cum_km - 10.0) < 1e-9
+    ok = ok and abs(model.points[2].cable_dist_cum_km - 12.134) < 1e-9
     return _result("reconcile: stated preserved, missing derived per segment", ok)
 
 
@@ -171,6 +186,50 @@ def test_commit_and_audit() -> bool:
     ok = ok and row2.get("slack_mode") == "hold_cable"
     ok = ok and row2.get("route_id") == result.route_id   # case-insensitive
     return _result("commit: registry row, layers, extras, lineage, audit", ok)
+
+
+def test_processing_b_to_a_measured_route() -> bool:
+    from qgis.core import QgsPointXY, QgsProcessingContext, QgsProcessingFeedback, QgsProject
+
+    from ..burial.rereference_qgis import rpl_route
+    from ..processing.import_rpl_algorithm import ImportRPLAlgorithm
+    from ..workbench.rpl_layer_io import RplLayerSync
+
+    store = _temp_store()
+    path = os.path.join(os.path.dirname(store.gpkg_path), "B-A.csv")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(
+            "Pos,Latitude,N/S,Longitude,E/W,KP,Bearing,Target Burial Depth (m),Cable Type\n"
+            "3,52.70,N,1.27,W,400+000,,,\n"
+            "2,51.35,N,1.27,W,250+000,180,1.5,outer\n"
+            "1,50.00,N,1.27,W,100+000,180,2.5,inner\n")
+    project = QgsProject.instance()
+    context = QgsProcessingContext()
+    context.setProject(project)
+    algorithm = ImportRPLAlgorithm()
+    algorithm.initAlgorithm()
+    result = algorithm.processAlgorithm({
+        algorithm.INPUT_FILE: path, algorithm.GPKG_PATH: store.gpkg_path,
+        algorithm.LOAD_LAYERS: False, algorithm.ACCEPT_WARNINGS: False,
+    }, context, QgsProcessingFeedback())
+    revision = store.get_rpl(result["RPL_ID"])
+    model = RplLayerSync(store.open_layer(revision["points_layer"]),
+                         store.open_layer(revision["lines_layer"])).load_model()
+    ok = [(p.pos_no, p.dist_cum_km, p.lon, p.depth_m) for p in model.points] == [
+        (1, 100, -1.27, None), (2, 250, -1.27, None), (3, 400, -1.27, None)]
+    ok &= [(s.attrs["CableType"], s.attrs["TargetBurialDepth"], s.attrs["SourceBearing"])
+           for s in model.segments] == [("inner", 2.5, 180), ("outer", 1.5, 180)]
+    ok &= all(abs(s.bearing_deg) < 1e-6 for s in model.segments)
+    route, distance, positions = rpl_route(store, revision, project)
+    a, b = QgsPointXY(-1.27, 50), QgsPointXY(-1.27, 52.7)
+    measured_end = 100 + distance.measureLine(a, b) / 1000
+    ok &= route.point_at_kp(100) == a and abs(route.kp_at_point(a).kp_km - 100) < 1e-6
+    ok &= abs(route.kp_at_point(b).kp_km - measured_end) < 1e-6
+    ok &= [kp for _, kp in positions] == [100, 250, 400]
+    audit = read_import_audit(store, result["RPL_ID"])
+    ok &= any(d["rule_id"] == "rpl_import.kp.reversed" for d in audit["information"])
+    ok &= not audit["accepted_warnings"] and audit["parser_version"] == im.PARSER_VERSION
+    return _result("Processing CSV to GeoPackage and measured KP at both physical endpoints", ok)
 
 
 def test_duplicate_revision_blocked() -> bool:
@@ -318,6 +377,7 @@ def run_all() -> list:
         test_reconcile_preserves_stated_and_fills_missing(),
         test_transform_projected(),
         test_commit_and_audit(),
+        test_processing_b_to_a_measured_route(),
         test_duplicate_revision_blocked(),
         test_failed_commit_leaves_no_artefacts(),
         test_inconsistent_model_refused(),

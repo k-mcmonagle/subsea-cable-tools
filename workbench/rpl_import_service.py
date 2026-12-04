@@ -197,6 +197,8 @@ def to_rpl_model(doc: ImportedRpl, source_file: str = ""
         if source_file:
             attrs["SourceFile"] = source_file
         attrs.update(seg.extras)
+        if seg.source_bearing_deg is not None:
+            attrs["SourceBearing"] = seg.source_bearing_deg
         segments.append(RplSegment(
             seq=len(segments), bearing_deg=seg.bearing_deg,
             dist_km=seg.dist_km, slack_pct=seg.slack_pct,
@@ -269,35 +271,39 @@ def reconcile_model(model: RplModel, da: QgsDistanceArea,
             report.derived_cable += 1
 
     # cumulative cascade only where the document left gaps
-    if derive_missing and model.points:
-        anchor_kp = model.points[0].dist_cum_km
-        anchor_cable = model.points[0].cable_dist_cum_km
-        need_kp = any(p.dist_cum_km is None for p in model.points)
-        need_cable = any(p.cable_dist_cum_km is None for p in model.points)
-        if need_kp or need_cable:
-            report.derived_cumulative = True
-            kp = anchor_kp if anchor_kp is not None else 0.0
-            cable = anchor_cable if anchor_cable is not None else 0.0
-            if model.points[0].dist_cum_km is None:
-                model.points[0].dist_cum_km = kp
-            if model.points[0].cable_dist_cum_km is None:
-                model.points[0].cable_dist_cum_km = cable
-            kp = model.points[0].dist_cum_km
-            cable = model.points[0].cable_dist_cum_km
-            for i, seg in enumerate(model.segments):
-                kp += seg.dist_km or 0.0
-                cable += seg.cable_dist_km or 0.0
-                target = model.points[i + 1]
-                if target.dist_cum_km is None and need_kp:
-                    target.dist_cum_km = kp
-                else:
-                    kp = target.dist_cum_km if target.dist_cum_km is not None else kp
-                if target.cable_dist_cum_km is None and need_cable:
-                    target.cable_dist_cum_km = cable
-                else:
-                    cable = (target.cable_dist_cum_km
-                             if target.cable_dist_cum_km is not None else cable)
+    if derive_missing:
+        for cumulative, span in (("dist_cum_km", "dist_km"),
+                                 ("cable_dist_cum_km", "cable_dist_km")):
+            if any(getattr(p, cumulative) is None for p in model.points):
+                _fill_cumulative(model, cumulative, span)
+                report.derived_cumulative = True
     return report
+
+
+def _fill_cumulative(model: RplModel, cumulative: str, span: str) -> None:
+    """Fill from the first known station in both directions, or from zero if none."""
+    if cumulative == "cable_dist_cum_km" and all(p.cable_dist_cum_km is None for p in model.points):
+        readings = [(i, p.attrs["SourceCableDistCumulative"]) for i, p in enumerate(model.points)
+                    if p.attrs.get("SourceCableDistCumulative") is not None]
+        if readings:
+            first, high = readings[0]
+            last, low = readings[-1]
+            high += sum(leg.cable_dist_km for leg in model.segments[:first])
+            low -= sum(leg.cable_dist_km for leg in model.segments[last:])
+            for i, reading in readings:
+                model.points[i].cable_dist_cum_km = low + (high - reading)
+    anchor = next((i for i, p in enumerate(model.points)
+                   if getattr(p, cumulative) is not None), 0)
+    if getattr(model.points[anchor], cumulative) is None:
+        setattr(model.points[anchor], cumulative, 0.0)
+    for i in range(anchor - 1, -1, -1):
+        value = getattr(model.points[i + 1], cumulative) - getattr(model.segments[i], span)
+        setattr(model.points[i], cumulative, value)
+    for i in range(anchor, len(model.segments)):
+        target = model.points[i + 1]
+        if getattr(target, cumulative) is None:
+            value = getattr(model.points[i], cumulative) + getattr(model.segments[i], span)
+            setattr(target, cumulative, value)
 
 
 # ---------------------------------------------------------------------------
