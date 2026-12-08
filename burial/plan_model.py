@@ -20,7 +20,7 @@ Signals:
 
 from __future__ import annotations
 
-from ..geopackage_health import is_corruption
+from ..geopackage_health import damage_help, is_corruption
 
 import dataclasses
 import json
@@ -174,11 +174,9 @@ class PlanModel(QObject):
             return False, None
         except Exception as exc:
             help_text = (
-                "\n\nSQLite reports corruption. This operation was not saved. "
-                "Keep this file and its sidecars; do not replace it with an older copy. "
-                "Use Plan file → Check / recover GeoPackages to compare saved copies "
-                "and try recovery into a new file. For synced folders, close QGIS on "
-                "both machines and pause sync before copying or recovery."
+                "\n\nThis operation was not saved. " + damage_help("Plan file")
+                + " For synced folders, close QGIS on both machines and let the sync "
+                "finish before copying or recovery."
                 if is_corruption(exc) else "")
             self.storeError.emit(
                 f"Could not {action}: the Burial Planner GeoPackage could not "

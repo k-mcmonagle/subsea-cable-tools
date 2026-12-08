@@ -66,29 +66,53 @@ For investigation measurements, see the [numeric dataset workflow](GROUND_NUMERI
 
 ## Damaged or conflicting Burial Planner files
 
-If SQLite reports **database disk image is malformed**, the affected write failed.
-Exclusion results can remain visible in the current session without being saved;
-the planner marks them **NOT SAVED** and stops generation after that failure.
-Other edits may have reached the file, so keep every candidate copy.
+If a plan file will not open, or SQLite reports **database disk image is malformed**
+or **malformed database schema**, the data is often intact. The usual cause is a
+file synced or copied while QGIS had it open, which leaves it beside `-wal` / `-shm`
+sidecar files from another machine or session. If the message appeared while saving,
+that write failed: exclusion results can remain visible in the current session
+without being saved; the planner marks them **NOT SAVED** and stops generation
+after that failure. Other edits may have reached the file, so keep every candidate copy.
 
-For OneDrive / SharePoint conflicts, close QGIS on all editing machines and pause
-sync before copying or recovering files. Preserve each GeoPackage together with
-any matching `-wal`, `-shm` and `-journal` files; do not delete those sidecars or
-replace a recent backup-named file with an older original based on its name.
+Keep the GeoPackage together with any `-wal`, `-shm` and `-journal` files; do not
+delete those sidecars or replace a recent backup-named file with an older original
+based on its name. For conflicts in a synced folder, close QGIS on all editing
+machines and let the sync finish first.
 
-Use **Burial Planner → Plan file… → Check / recover GeoPackages…** to select
-copies and compare SQLite integrity, saved plan names and modification times,
-change-log times, and stored row counts. File timestamps alone cannot establish
-which copy has the intended work. Damaged files can produce incomplete summaries.
-The check is available even when a plan file cannot be opened.
+Use **Burial Planner → Plan file… → Check / recover GeoPackages…** (also in the
+plugin menu and the Workbench **File** menu). The current file is checked when the
+window opens; add backup or conflict copies to compare SQLite integrity, saved
+plan names and modification times, change-log times and stored row counts. File
+timestamps alone cannot establish which copy has the intended work. The check is
+available even when a plan file cannot be opened.
 
-**Create checked copy…** makes a new SQLite snapshot including committed WAL
-data. **Try index repair in a new copy…** also rebuilds indexes in that copy and
-keeps the output only if its SQLite integrity check passes. This can fix some
-index damage; it cannot salvage unreadable table pages, merge conflicting edits,
-or recover changes that never saved. Review the recovered plans before adopting
-the new file using **Open existing plans…**. A passing SQLite check does not
-validate every geometry, external source link, or plan decision.
+**Recover into a new file…** never changes the selected file. It tries, in order:
+
+1. an exact checked copy, including committed write-ahead-log data;
+2. the same copy with its indexes rebuilt;
+3. the main file without its sidecar files, when those do not belong to it. Edits
+   that were still in the write-ahead log are then not included;
+4. a rebuild from every table and row that can still be read. Rows on damaged pages,
+   and tables whose definition cannot be read, are left out and listed.
+
+The window states which method worked and whether the result is a complete copy.
+Review the recovered plans, then adopt the new file using **Open existing plans…**.
+It cannot merge conflicting edits or recover changes that never saved, and a passing
+SQLite check does not validate every geometry, external source link or plan decision.
+**Create checked copy…** makes a standalone snapshot of a sound file for hand-off.
+
+### Sharing a plan file
+
+- One editor at a time. Close QGIS and let the sync or transfer finish before the
+  next person opens the file.
+- In a recognised synced folder, and on network shares,
+  the planner does not use a write-ahead log for its own writes. QGIS still creates
+  `-wal` / `-shm` files while the plan's map layers are loaded and removes them when
+  the project closes. To stop that for all GeoPackages, set the QGIS setting
+  `qgis/walForSqlite3` to `false` (Python console:
+  `QgsSettings().setValue("qgis/walForSqlite3", False)`), then restart QGIS.
+- Team sites synced to a folder named after the organisation are not recognised
+  automatically; the advice above still applies there.
 
 Starting a new file is a reasonable alternative when rebuilding is easier.
 Keep working GeoPackages in an unsynced local folder with one editor at a time.

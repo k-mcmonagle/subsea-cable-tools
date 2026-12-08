@@ -11,8 +11,8 @@ transactions.
 
 No QGIS imports (``plugin_log`` falls back to stdlib logging) so the
 behaviour is unit-testable headlessly. Connections are cached per file with
-``journal_mode=WAL`` and ``synchronous=NORMAL`` (network shares excepted,
-below). Backups always use the SQLite backup API and validate the new
+``journal_mode=WAL`` and ``synchronous=NORMAL`` (network shares and synced
+folders excepted, below). Backups always use the SQLite backup API and validate the new
 file; a checkpoint alone cannot make a later raw copy safe while other
 connections can still write.
 
@@ -22,7 +22,9 @@ use ``has_table`` — read-only and uncached — to probe any other file.
 Files on a network share keep SQLite's default rollback journal: WAL needs
 shared memory between every process using the file, which network file
 systems do not provide (https://www.sqlite.org/wal.html), so concurrent
-access from two machines could corrupt a WAL database.
+access from two machines could corrupt a WAL database. Folders kept by a
+file-sync client are treated the same way: the
+client uploads the database and its ``-wal`` file independently.
 
 Thread contract: main thread only (sqlite3's default same-thread check is
 left enabled as a guard). Background tasks never touch the store.
@@ -37,7 +39,7 @@ from typing import Dict, List, Optional, Sequence
 from urllib.parse import quote
 
 from ..plugin_log import log_warning
-from ..geopackage_health import checked_snapshot, is_corruption
+from ..geopackage_health import checked_snapshot, is_corruption, sync_folder_name
 
 _connections: Dict[str, sqlite3.Connection] = {}
 
@@ -155,12 +157,15 @@ def connect(path: str) -> sqlite3.Connection:
 
 
 def _configure_journal(conn: sqlite3.Connection, path: str) -> None:
-    if is_network_path(path):
+    if is_network_path(path) or sync_folder_name(path):
         # Rollback journal with the default synchronous=FULL: WAL on a
-        # network share is unsafe (see the module docstring). A file made
-        # WAL on a local disk and later moved to a share is switched back;
-        # that needs exclusive access, so it may have to wait for a later
-        # open when another session has the file.
+        # network share is unsafe (see the module docstring), and in a
+        # synced folder the -wal file is uploaded separately from the
+        # database, so another machine can receive a mismatched pair that
+        # SQLite reports as malformed. A file made WAL on a local disk and
+        # later moved here is switched back; that needs exclusive access,
+        # so it may have to wait for a later open when another connection
+        # (a map layer, another session) has the file.
         try:
             mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
         except sqlite3.OperationalError as exc:
@@ -169,9 +174,9 @@ def _configure_journal(conn: sqlite3.Connection, path: str) -> None:
             mode = None
         if mode is None or str(mode[0]).lower() == "wal":
             log_warning(
-                "Burial Planner: the plan file is on a network share but "
-                "still uses a write-ahead log (another session has it "
-                f"open); close the other session: {path}")
+                "Burial Planner: the plan file is on a network share or in "
+                "a synced folder but still uses a write-ahead log while "
+                f"another connection has it open: {path}")
         return
     try:
         # WAL removes the per-write rollback-journal create/fsync/delete

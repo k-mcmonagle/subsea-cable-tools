@@ -1167,6 +1167,35 @@ proposal. The current planner continues to use its single-pass model.
   Defaults* in *Label contents…* is used, because the style is never
   rewritten silently.
 
+## Files damaged by sync or copying (December 2026)
+
+- **"Malformed" usually means mismatched sidecar files, not lost data.** A sync
+  client uploads a GeoPackage and its `-wal` file independently, so another
+  machine can hold a main file and a write-ahead log from different moments (or
+  its own stale log beside a newer main file). SQLite applies the log and reports
+  the result as `database disk image is malformed` or `malformed database schema`.
+  The earlier recovery (checked copy, index rebuild) read through the same log and
+  failed on exactly these files.
+- **Recovery is a ladder into a new file** (`geopackage_health.recover`): exact
+  copy; index rebuild; the main file read with its sidecars ignored
+  (`immutable=1`); then a table-by-table salvage, tolerant of schema entries this
+  SQLite cannot parse (`writable_schema`), keeping whichever of with/without
+  sidecars holds more rows. Every result must pass the integrity check; the
+  source and its sidecars are only read. A spatial index that cannot be copied
+  is dropped with its triggers and extension row rather than left half-built.
+- **The result states its own completeness.** Leaving the log out or skipping
+  unreadable rows can lose recent edits, so the dialog says which method worked
+  and never opens or adopts the file itself.
+- **A mismatched log that happens to apply cleanly cannot be detected.** The
+  file then opens with the other machine's state. Prevention is the only
+  defence: the Burial Planner keeps the rollback journal in recognised synced
+  folders as it does on network shares, and the documentation asks for one
+  editor at a time. QGIS's own WAL use while layers are loaded
+  (`qgis/walForSqlite3`) is a user setting the plugin does not change.
+- **Sync folders are recognised by name and by the sync client's environment
+  variables only.** A false negative costs nothing new; a false positive costs
+  some write speed.
+
 ## Files from a newer plugin version (October 2026)
 
 **Burial Planner handoff (December 2026).** New files and existing schema 13 files use the schema 13 section layout. A schema 13 editor already open at the time of an in-place upgrade can still replace section rows and clear newer fields. The earlier tool configuration dialog also drops slope limits it does not recognise. Keep named notes and per-tool slope limits in a separately named schema 14 GeoPackage. Take a SQLite snapshot of committed work, upgrade and check it before publishing the new filename, and keep the source available for handoff. A project using the copy follows its own plan layers. Two copies have separate edit histories.

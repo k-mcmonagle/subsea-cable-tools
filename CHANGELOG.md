@@ -59,6 +59,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Shared and synced project files:** **Check / recover GeoPackages** now recovers Burial Planner, Workbench and other tool files reported as malformed after a file sync or a copy made while QGIS was open, by leaving out mismatched `-wal` / `-shm` files or rebuilding from the readable tables; it is also in the plugin menu and the Workbench **File** menu. The Burial Planner no longer uses a write-ahead log in recognised synced folders, and the Workbench reports a damaged file instead of showing "Not connected".
 - **Import RPL** handles routes listed in decreasing KP order, kilometre-plus-metre KPs, and decimal coordinates with separate N/S and E/W columns. Burial targets and water depths import into their own fields.
 - **Burial Planner — shared edits:** the planner checks for intervening changes before saving section edits, generation results and tool configurations, and keeps tool dialog entries available if a save is cancelled.
 - **Burial Planner — CSV export:** planner CSV files identify their UTF-8 encoding for spreadsheet readers and use plain “to” for generated KP moves and target-depth ranges in the sections export.

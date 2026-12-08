@@ -78,6 +78,7 @@ class SubseaCableTools:
         'planner_action', 'burial_action', 'transit_measure_action',
         'explorer_action', 'cable_library_action', 'kp_settings_action',
         'save_layers_gpkg_action', 'route_comments_action', 'annotation_review_action',
+        'check_gpkg_action',
     )
 
     def __init__(self, iface):
@@ -296,6 +297,13 @@ class SubseaCableTools:
             log_exception("Could not add 'Save Layers to GeoPackage…' to the "
                           "Layers panel context menu")
 
+        # Any tool's GeoPackage that will not open (see geopackage_health).
+        self.check_gpkg_action = self.add_action(
+            QgsApplication.getThemeIcon("/mActionRefresh.svg"),
+            "Check / recover GeoPackages…", self.check_geopackages,
+            tooltip="Check a tool's GeoPackage that will not open or is reported "
+                    "as damaged, and recover it into a new file.")
+
         self._add_experimental_toolbar_menu()
 
         # Re-add / repair Cable Route Workbench and Burial Planner layers
@@ -446,6 +454,13 @@ class SubseaCableTools:
         self.cable_library_dialog.show()
         self.cable_library_dialog.raise_()
         self.cable_library_dialog.activateWindow()
+
+    def check_geopackages(self):
+        from qgis.core import QgsProject
+        from .geopackage_health_dialog import GeoPackageHealthDialog
+        folder =os.path.dirname(QgsProject.instance().fileName() or "")
+        GeoPackageHealthDialog(folder, self._main_window(), tool="Subsea Cable Tools",
+                               open_hint="the tool's own Open existing action").exec()
 
     def show_kp_settings(self):
         from .kp_settings_dialog import edit_global_kp_settings

@@ -268,7 +268,8 @@ def _friendly(exc: BaseException, path: str, action: str) -> CommentStoreError:
     elif "disk" in low and ("full" in low or "i/o" in low):
         why = f"The disk holding {name} is full or unavailable."
     elif "malformed" in low or "not a database" in low:
-        why = f"{name} is damaged or is not a GeoPackage."
+        why = (f"{name} is damaged or is not a GeoPackage. Keep the file as it is and use Plugins → "
+               "Subsea Cable Tools → Check / recover GeoPackages to recover it into a new file.")
     else:
         why = f"{name}: {text}"
     return CommentStoreError(f"Could not {action}. {why}")

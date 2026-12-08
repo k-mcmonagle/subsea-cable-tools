@@ -35,6 +35,7 @@ from qgis.PyQt.QtWidgets import (
 )
 from qgis.core import QgsProject, QgsVectorLayer
 
+from ..geopackage_health import damage_help
 from ..plugin_log import log_exception
 from ..qgis_compat import (
     WINDOW_HINT_CLOSE,
@@ -80,6 +81,7 @@ class WorkbenchDock(QDockWidget):
         self._pending_removed_workbench_layers = set()
         self._migrated_store_path = ""
         self._newer_store_warned = ""   # registry from a newer plugin version, said once
+        self._damaged_store_warned = ""  # registry SQLite reports as damaged, said once
         self._compare_dialogs = set()   # open RplCompareDialogs (kept alive)
         self.setObjectName("CableRouteWorkbenchDock")
         self.setAllowedAreas(
@@ -109,6 +111,7 @@ class WorkbenchDock(QDockWidget):
         store_menu = QMenu(store_btn)
         store_menu.addAction("Open existing Workbench...", self._open_existing_workbench)
         store_menu.addAction("Create new Workbench...", self._create_new_workbench)
+        store_menu.addAction("Check / recover GeoPackages...", self._check_geopackages)
         store_menu.addSeparator()
         store_menu.addAction("Manage assemblies...", self._manage_assemblies)
         store_menu.addSeparator()
@@ -536,7 +539,35 @@ class WorkbenchDock(QDockWidget):
         if self.assessment_panel.store is not store:
             self.assessment_panel.set_store(store)
 
+    def _check_geopackages(self):
+        from ..geopackage_health_dialog import GeoPackageHealthDialog
+
+        store = self.rpl_panel.store
+        path = store.gpkg_path if store is not None else self._workbench_dialog_folder()
+        GeoPackageHealthDialog(path, self, tool="Cable Route Workbench",
+                               open_hint="File → Open existing Workbench").exec()
+
+    def _warn_if_damaged(self, store) -> bool:
+        """Say once per file why a damaged registry shows as not connected."""
+        damage = getattr(store, "damage", "") if store is not None else ""
+        if not damage:
+            return False
+        path = os.path.normcase(os.path.abspath(store.gpkg_path))
+        if path != self._damaged_store_warned:
+            self._damaged_store_warned = path
+            QMessageBox.warning(
+                self, "Cable Route Workbench",
+                f"The Workbench file could not be read.\n{store.gpkg_path}\n\n{damage}\n\n"
+                + damage_help("File"))
+        return True
+
     def _update_store_label(self, store, rpl_count=None):
+        if self._warn_if_damaged(store):
+            self.store_label.setText(f"{os.path.basename(store.gpkg_path)} (damaged)")
+            self.store_label.setToolTip(
+                f"{os.path.abspath(store.gpkg_path)}\nSQLite reports this file as damaged. "
+                "Use File → Check / recover GeoPackages.")
+            return
         if store is None or not store.exists():
             self.store_label.setText("Not connected")
             self.store_label.setToolTip(
@@ -609,6 +640,9 @@ class WorkbenchDock(QDockWidget):
         if create:
             store.ensure_created()
         elif not store.exists():
+            if store.damage:
+                raise ValueError(f"{os.path.basename(path)} could not be read ({store.damage}).\n\n"
+                                 + damage_help("File"))
             raise ValueError(
                 "This GeoPackage is not a Cable Route Workbench registry. "
                 "Choose the Workbench file containing its registry tables, not an exported layer."

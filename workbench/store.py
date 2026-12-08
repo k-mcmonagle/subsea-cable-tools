@@ -35,7 +35,7 @@ import sqlite3
 from contextlib import contextmanager
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from ..geopackage_health import migration_snapshot
+from ..geopackage_health import damage_help, is_corruption, migration_snapshot
 
 from qgis.core import (
     QgsCoordinateTransformContext,
@@ -123,6 +123,8 @@ class WorkbenchStore:
         self._registry_ready = False
         # The file (normalised path) last found writable by this version.
         self._version_ok = ""
+        # SQLite's message when the file last read as damaged ('' when sound).
+        self.damage = ""
         # Called with this store after every committed write transaction
         # (None: nothing). The Workbench dock uses it to record the registry
         # in the QGIS project on the first real write, never on a read.
@@ -289,6 +291,12 @@ class WorkbenchStore:
 
     def _write_failed(self, exc: BaseException) -> WorkbenchStoreError:
         log_exception(f"Workbench: registry write to {self.gpkg_path} failed and was rolled back")
+        if is_corruption(exc):
+            self.damage = str(exc)
+            return WorkbenchStoreError(
+                f"Could not save to the Workbench GeoPackage "
+                f"'{os.path.basename(self.gpkg_path)}' ({exc}). Nothing was changed.\n\n"
+                + damage_help("File"))
         return WorkbenchStoreError(
             f"Could not save to the Workbench GeoPackage "
             f"'{os.path.basename(self.gpkg_path)}' ({exc}). Nothing was changed; "
@@ -381,7 +389,10 @@ class WorkbenchStore:
         try:
             with self._reading() as conn:
                 exists = gpkg_sql.table_exists(conn, table)
-        except sqlite3.Error:
+            self.damage = ""
+        except sqlite3.Error as exc:
+            if is_corruption(exc):
+                self.damage = str(exc)
             if self._tx_conn is not None:
                 raise
             log_exception(f"Workbench: SQLite probe of {self.gpkg_path} failed; using OGR")
@@ -397,7 +408,9 @@ class WorkbenchStore:
         try:
             with self._reading() as conn:
                 rows = gpkg_sql.read_rows(conn, table)
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if is_corruption(exc):
+                self.damage = str(exc)
             if self._tx_conn is not None:
                 raise
             log_exception(f"Workbench: SQLite read of {table} failed; using OGR")

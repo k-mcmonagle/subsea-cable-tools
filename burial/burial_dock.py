@@ -71,6 +71,7 @@ except (ImportError, AttributeError):  # pragma: no cover
 from ..elided_label import ElidedLabel
 from ..plotkit.widgets import StayOpenMenu
 from ..plugin_log import log_debug, log_exception, log_info, log_warning
+from ..geopackage_health import damage_help, is_corruption
 from ..schema_guard import NewerVersionError
 from ..qgis_compat import (
     DIALOG_ACCEPTED,
@@ -596,6 +597,12 @@ class BurialPlannerDock(QDockWidget):
         except Exception as first_error:
             # A missing saved file stays disconnected until Open existing.
             # Never replace it with an empty file or a different default.
+            if is_corruption(first_error):
+                # Shown as written: "locate the original file" would mislead.
+                self._store_version_error = True
+                return DetachedStore(path), path, (
+                    f"The Burial Planner file could not be read.\n{path}\n\n{first_error}\n\n"
+                    + damage_help("Plan file"))
             return DetachedStore(path), path, str(first_error)
 
     @staticmethod
@@ -1144,7 +1151,8 @@ class BurialPlannerDock(QDockWidget):
                 self._switch_store(store, store.gpkg_path, copy_layers=layers)
         except Exception as exc:
             QMessageBox.warning(self, "Burial Planner",
-                                f"Could not open this plan file:\n{exc}")
+                                f"Could not open this plan file:\n{exc}"
+                                + (f"\n\n{damage_help('Plan file')}" if is_corruption(exc) else ""))
             return
 
     def _new_gpkg(self) -> bool:
