@@ -137,6 +137,7 @@ class PlanModel(QObject):
         self._route_geom_fp = ""
         self._kp_path_fp: Optional[str] = None
         self.route = None            # RouteFrame over the plan's RPL (WGS84)
+        self.route_layer = None
         self.cable_type_ranges: List[Tuple[float, float, str]] = []
         self.distance = None
         self.resolved_rpl_id = ""
@@ -358,6 +359,7 @@ class PlanModel(QObject):
         self._kp_path_fp = None
         self.route = None
         self.cable_type_ranges = []
+        self.route_layer = None
         self.resolved_rpl_id = ""
         self.route_notice = ""
         self.acq_cache.clear()
@@ -386,6 +388,7 @@ class PlanModel(QObject):
     def _load_route(self) -> None:
         """Route geometry from the Workbench RPL, or any registered line layer."""
         self.route = None
+        self.route_layer = None
         self.cable_type_ranges = []
         self.distance = None
         self.resolved_rpl_id = ""
@@ -435,6 +438,7 @@ class PlanModel(QObject):
         if lines_layer is None or not lines_layer.isValid():
             self.route_error = "The plan's route layer could not be opened."
             return
+        self.route_layer = lines_layer
         try:
             if rpl_row is not None:
                 # The one way an RPL becomes a route: measured WGS84
@@ -2410,11 +2414,12 @@ class PlanModel(QObject):
     def write_cpt_layer(self) -> bool:
         """Rewrite the CPT locations layer from the register (after commits:
         the layer writer cannot run inside the registry transaction)."""
-        from . import cpt_register
+        from . import cpt_register, cpt_reports
         ok, _ = self._store_write(
             "write the CPT locations layer",
             lambda: cpt_register.write_layer(self.store, self.store.list_cpt_campaigns(),
-                                             self.store.list_cpts()))
+                                             cpt_reports.display_headers(self.store.list_cpts(),
+                                                 self.store.read_table(schema.TABLE_CPT_REPORT)).values()))
         if ok:
             try:
                 from . import map_layers
@@ -2433,6 +2438,36 @@ class PlanModel(QObject):
         self.write_cpt_layer()
         self.cpts.invalidate()
         self.cptsChanged.emit()
+
+    def save_cpt_reports(self, original, updated):
+        """Commit a reviewed set of report links without rewriting any AGS records."""
+        if original == updated:
+            return True
+        try:
+            self.store.ensure_created()
+        except Exception as exc:
+            self.storeError.emit(str(exc))
+            return False
+
+        def write():
+            current = {r["report_id"]: r for r in self.store.read_table(schema.TABLE_CPT_REPORT)}
+            if current != original:
+                raise ValueError("The report mappings changed elsewhere. Reopen the report list to review them.")
+            chosen = {r["ags_id"] for key, r in updated.items() if r.get("ags_id")
+                      and r["ags_id"] != original.get(key, {}).get("ags_id")}
+            if chosen and chosen - {c["cpt_id"] for c in self.store.list_cpts()}:
+                raise ValueError("A selected AGS test was removed. Reopen the report list to review that match.")
+            if self.store._sql() is None:
+                self.store.write_table(schema.TABLE_CPT_REPORT, list(updated.values()))
+                return
+            self.store.upsert_rows(schema.TABLE_CPT_REPORT, [r for key, r in updated.items()
+                                   if original.get(key) != r])
+            self.store.delete_rows(schema.TABLE_CPT_REPORT, list(original.keys() - updated.keys()))
+
+        ok, _ = self._store_transaction("save CPT report mappings", write)
+        if ok:
+            self._after_cpts_changed()
+        return ok
 
     # -- BAS register --------------------------------------------------------
     def _load_bas_rows(self) -> None:

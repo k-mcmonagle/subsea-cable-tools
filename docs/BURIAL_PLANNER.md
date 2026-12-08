@@ -1,5 +1,13 @@
 # Burial Planner
 
+## Export the plan map
+
+Under **Review & Export → Export**, choose **Plan map (KML / KMZ)…** or **Plan map (zipped Shapefiles)…**. The export includes the current plan's populated sections, events and hazards in WGS84. Sections follow the route between their boundary KPs. The section attributes include the Builder columns and any named notes.
+
+KML carries section colours and widths and rendered point icons for events and hazards. Keep the generated `_icons` folder alongside a plain KML when sharing it, or choose KMZ to bundle everything into one file. Standard KML displays solid lines. QGIS line patterns and more complex renderer settings are available in the Shapefile delivery.
+
+Extract the Shapefile ZIP into one folder. Each geometry layer has its own `.shp` and associated files. QGIS reads the matching `.qml` style on opening the layer. Other GIS applications can use its attributes for styling. DBF field names are shortened. If a text value exceeds the DBF limit, the archive also includes that layer's complete attribute table as a UTF-8 CSV.
+
 ## Plan Builder
 
 Events and sections open in installation order. For a decreasing-KP plan the first row covers the high-KP end of the route. The Start KP and End KP cells keep their low and high bounds. Use the Sections order selector to switch views. Drag column headers to rearrange them or right-click a header to choose visible columns. Use the boundary editing actions to change the actual plan.

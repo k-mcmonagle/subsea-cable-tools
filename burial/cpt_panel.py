@@ -11,6 +11,7 @@ from the route a CPT may be, how far along the route it represents).
 from __future__ import annotations
 
 import json
+import os
 from typing import Dict, List, Optional
 
 from qgis.core import QgsProject
@@ -45,16 +46,17 @@ from ..qgis_compat import (
     MESSAGEBOX_YES,
     SELECTION_BEHAVIOR_SELECT_ROWS,
     SELECTION_MODE_EXTENDED,
+    is_deleted,
     qt_exec,
 )
-from . import cpt_register, schema, ui_helpers
+from . import cpt_register, cpt_reports, schema, ui_helpers
 from .cpt_plot import build_entries
 
 SORT_ASCENDING = getattr(getattr(Qt, "SortOrder", Qt), "AscendingOrder")
 
 _SETTINGS_ROOT = "SubseaCableTools/BurialPlanner"
 _COLUMNS = ["CPT", "KP", "Offset", "On this plan", "Water depth (m)", "Penetration (m)",
-            "Readings", "qc max (MPa)", "Tested", "Import", "Summary"]
+            "Readings", "qc max (MPa)", "Tested", "Import", "Summary", "Report"]
 _ALL = "__all__"
 
 
@@ -182,6 +184,8 @@ class CptPanel(QWidget):
         self._log_window = None
         self._loading = False
         self._watched_layer_id = ""
+        self._checked_map_headers = None
+        self._name_items = {}
 
         # Overlay controls: shown in the Ground Model display row in every mode.
         self.overlay_controls = QWidget()
@@ -206,13 +210,16 @@ class CptPanel(QWidget):
         self.campaign = QComboBox()
         self.campaign.setMinimumWidth(200)
         self.campaign.setToolTip("CPT imports in this project (shared by every plan).")
-        self.campaign.currentIndexChanged.connect(lambda *_a: self._fill_table())
+        self.campaign.currentIndexChanged.connect(self._campaign_changed)
         row.addWidget(QLabel("Import"))
         row.addWidget(self.campaign, 1)
+        actions = QHBoxLayout()
         self.buttons: Dict[str, QPushButton] = {}
         for key, label, tip, callback in (
                 ("import", "Import AGS…", "Import CPTs from AGS 3 / AGS 4 files, optionally joined to a "
                  "position and summary table by CPT name.", self._import),
+                ("reports", "CPT reports…", "Import a CSV, link PDF or PNG files, and review or edit matches.",
+                 self._reports),
                 ("sources", "Sources…", "Locate moved original files while retaining the saved CPTs.", self._sources),
                 ("edit", "Edit…", "Change the files, the position table or the register details of the "
                  "selected import.", self._edit),
@@ -230,13 +237,15 @@ class CptPanel(QWidget):
             button.setToolTip(tip)
             button.clicked.connect(callback)
             self.buttons[key] = button
-            row.addWidget(button)
+            (row if key in ("import", "reports") else actions).addWidget(button)
         self.show_map = QCheckBox("Show on map")
         self.show_map.setToolTip("The CPT locations layer (Burial Planner group), labelled by name.")
         self.show_map.setChecked(bool(QSettings().value(f"{_SETTINGS_ROOT}/cpt_layer_visible", True, type=bool)))
         self.show_map.toggled.connect(self._map_toggled)
         row.addWidget(self.show_map)
         layout.addLayout(row)
+        actions.addStretch()
+        layout.addLayout(actions)
         self.spacing = QLabel()
         self.spacing.setWordWrap(True)
         self.spacing.setToolTip(
@@ -261,7 +270,7 @@ class CptPanel(QWidget):
         # Route order by default (the user may sort by any column).
         self.table.horizontalHeader().setSortIndicator(1, SORT_ASCENDING)
         self.table.itemSelectionChanged.connect(self._selection_changed)
-        self.table.cellDoubleClicked.connect(lambda *_a: self.open_logs())
+        self.table.cellDoubleClicked.connect(lambda _row, col: self.open_logs(report=col == _COLUMNS.index("Report")))
         ui_helpers.enable_column_menu(self.table, f"{_SETTINGS_ROOT}/cpt_table_columns",
                                       always_visible=(0,), default_hidden=("Tested",))
         layout.addWidget(self.table, 1)
@@ -301,7 +310,9 @@ class CptPanel(QWidget):
         self.campaign.blockSignals(True)
         self.campaign.clear()
         campaigns = self.register.campaigns
-        self.campaign.addItem(f"All imports ({len(self.register.cpts)} CPTs)", _ALL)
+        self.campaign.addItem(f"All imports ({len(self.register.display)} CPTs)", _ALL)
+        if self.register.reports:
+            self.campaign.addItem("CPTs with reports", cpt_reports.REPORT_GROUP)
         counts: Dict[str, int] = {}
         for cpt in self.register.cpts:
             counts[cpt.get("campaign_id")] = counts.get(cpt.get("campaign_id"), 0) + 1
@@ -324,15 +335,23 @@ class CptPanel(QWidget):
         campaigns = self.register.campaigns
         return campaigns[0] if len(campaigns) == 1 else None
 
+    def _campaign_changed(self, *_args):
+        self._fill_table()
+        if self._log_window is not None and self._log_window.isVisible():
+            self._log_window.set_order(self.ordered_ids(), self.placements)
+            self._log_window.sync()
+
     def _place(self) -> None:
         """Place the CPTs of current imports; superseded imports are listed
         but neither placed nor drawn."""
         view = self.view()
-        rows, notes = cpt_register.place(self.model.route, self.register.active_cpts(),
-                                         float(view["max_offset_m"]), float(view["half_range_m"])) \
+        superseded = self.register.superseded_ids()
+        current = [c for c in self.register.display.values() if c.get("campaign_id") not in superseded]
+        rows, notes = cpt_register.place(self.model.route, current,
+                                         float(view["max_offset_m"]), float(view["half_range_m"]),
+                                         report_basis=cpt_reports.route_basis(self.model) if self.register.reports else "") \
             if self.model.route is not None else ([], [])
         self.placements = {r["cpt_id"]: r for r in rows}
-        superseded = self.register.superseded_ids()
         for cpt in self.register.cpts:
             if cpt.get("campaign_id") in superseded:
                 self.placements[cpt["cpt_id"]] = {"cpt_id": cpt["cpt_id"], "name": cpt.get("name"),
@@ -342,7 +361,7 @@ class CptPanel(QWidget):
 
     def ordered_ids(self, cpts: Optional[List[Dict]] = None) -> List[str]:
         """CPT ids: placed by KP, then the rest by name."""
-        cpts = self.register.cpts if cpts is None else cpts
+        cpts = self.visible_cpts() if cpts is None else cpts
 
         def key(cpt):
             placement = self.placements.get(cpt["cpt_id"]) or {}
@@ -351,13 +370,19 @@ class CptPanel(QWidget):
                     kp if kp is not None else 0.0, str(cpt.get("name") or "").casefold())
         return [c["cpt_id"] for c in sorted(cpts, key=key)]
 
-    def _fill_table(self) -> None:
+    def visible_cpts(self):
         wanted = self.campaign.currentData()
-        cpts = [c for c in self.register.cpts if wanted in (None, _ALL) or c.get("campaign_id") == wanted]
+        if wanted == cpt_reports.REPORT_GROUP:
+            return [c for c in self.register.display.values() if c.get("reports")]
+        return [c for c in self.register.display.values() if wanted in (None, _ALL) or c.get("campaign_id") == wanted]
+
+    def _fill_table(self) -> None:
+        cpts = self.visible_cpts()
         names = {c.get("campaign_id"): c.get("name") or "" for c in self.register.campaigns}
         selected = set(self.selected_ids())
         self.table.setSortingEnabled(False)
         with ui_helpers.silent_rebuild(self.table):
+            self._name_items.clear()
             self.table.setRowCount(0)
             for cpt_id in self.ordered_ids(cpts):
                 cpt = self.register.by_id(cpt_id)
@@ -368,7 +393,7 @@ class CptPanel(QWidget):
                 values = [
                     (cpt.get("name") or "", None),
                     (schema.format_kp(placement["kp"]) if placement.get("kp") is not None else "", placement.get("kp")),
-                    (cpt_register.side_text(placement.get("offset_m")),
+                    ("Unknown" if cpt.get("kp_anchor") else cpt_register.side_text(placement.get("offset_m")),
                      abs(placement["offset_m"]) if placement.get("offset_m") is not None else None),
                     (status, None),
                     (_num(cpt.get("water_depth_m"), 1), cpt.get("water_depth_m")),
@@ -377,15 +402,18 @@ class CptPanel(QWidget):
                     (str(cpt.get("readings") or 0), cpt.get("readings")),
                     (_num(cpt.get("max_qc_mpa"), 3), cpt.get("max_qc_mpa")),
                     (cpt.get("tested") or "", None),
-                    (names.get(cpt.get("campaign_id"), ""), None),
+                    ("CPT reports" if cpt.get("report_only") else names.get(cpt.get("campaign_id"), ""), None),
                     (cpt.get("summary") or "", None),
+                    (", ".join(os.path.basename(r["path"]) for r in cpt.get("reports", [])), None),
                 ]
                 for column, (text, sort_key) in enumerate(values):
                     item = _SortItem(text, sort_key)
                     if column == 0:
                         item.setData(ITEM_DATA_USER_ROLE, cpt_id)
+                        self._name_items[cpt_id] = item
                         warnings = (cpt.get("meta") or {}).get("warnings") or []
-                        item.setToolTip(f"{cpt.get('source_file')} ({cpt.get('ags_version')})"
+                        item.setToolTip(str(cpt.get("position_source") or "") if cpt.get("report_only") else
+                                        f"{cpt.get('source_file')} ({cpt.get('ags_version')})"
                                         + (("\n⚠ " + "\n⚠ ".join(warnings[:6])) if warnings else ""))
                     if column == 3 and status != "placed":
                         item.setForeground(ui_helpers.qcolor("warn"))
@@ -398,10 +426,10 @@ class CptPanel(QWidget):
             # row would keep only the last in extended selection mode).
             from qgis.PyQt.QtCore import QItemSelection, QItemSelectionModel
             selection = QItemSelection()
-            for row in range(self.table.rowCount()):
-                item = self.table.item(row, 0)
-                if item is not None and item.data(ITEM_DATA_USER_ROLE) in selected:
-                    index = self.table.model().index(row, 0)
+            for ident in selected:
+                item = self._name_items.get(ident)
+                if item is not None:
+                    index = self.table.model().index(item.row(), 0)
                     selection.select(index, index)
             flags = getattr(QItemSelectionModel, "SelectionFlag", QItemSelectionModel)
             self.table.selectionModel().select(selection, flags.Select | flags.Rows)
@@ -413,23 +441,23 @@ class CptPanel(QWidget):
         scope = self.model.gen_params().scope
         self.spacing.setText(spacing_text(spacing_summary(
             self.placements.values(), scope.start_km, scope.end_km)))
-        cpts = self.register.cpts
+        cpts = list(self.register.display.values())
         has = bool(cpts)
         for key in ("edit", "reload", "remove"):
             self.buttons[key].setEnabled(self.selected_campaign() is not None)
         self.buttons["sources"].setEnabled(bool(self.register.campaigns))
         for key in ("logs", "section"):
             self.buttons[key].setEnabled(has)
-        self.buttons["section"].setEnabled(has and bool(self.model.plan))
+        self.buttons["section"].setEnabled(bool(self.register.active_cpts()) and bool(self.model.plan))
         if not has:
             self.status.setText("No CPTs in this project yet. Import AGS… reads AGS 3 or AGS 4 files and "
-                                "an optional table of positions, water depth and horizons per CPT.")
+                                "an optional positions table. CPT reports… links PDFs and PNGs with or without AGS.")
             self.status.setStyleSheet(ui_helpers.hint_style())
             return
         placed = sum(1 for p in self.placements.values() if p["status"] == "placed")
         unpositioned = sum(1 for c in cpts if c.get("lat") is None)
         view = self.view()
-        text = f"{len(cpts)} CPT(s) in {len(self.register.campaigns)} import(s)"
+        text = f"{len(cpts)} CPT(s), {len(self.register.campaigns)} AGS import(s), {len(self.register.reports)} report(s)"
         if self.model.route is None:
             text += "; set the plan's route to place them by KP."
         else:
@@ -465,9 +493,14 @@ class CptPanel(QWidget):
         view = self.view()
         profile = getattr(self.dock, "profile", None)
         if profile is not None and hasattr(profile, "set_cpts"):
-            profile.set_cpts([(p["kp"], f"{p['name']} ({cpt_register.side_text(p.get('offset_m'))})")
-                              for p in self.placements.values() if p.get("status") == "placed"]
-                             if self.model.plan else [])
+            markers = []
+            for p in self.placements.values():
+                if self.model.plan and p.get("status") == "placed":
+                    side = cpt_register.side_text(p["offset_m"]) if p.get("offset_m") is not None else "offset unknown"
+                    markers.append((p["kp"], f"{p['name']} ({side})", p["cpt_id"]))
+            profile.set_cpts(markers)
+        self.plot.set_report_markers([p for p in self.placements.values() if p.get("report_only")
+                                      and p.get("status") == "placed"] if self.model.plan and view["show"] else [])
         if not view["show"] or not self.model.plan or not self.placements:
             self.plot.set_cpts(None)
             return
@@ -516,19 +549,19 @@ class CptPanel(QWidget):
             self.dock.flash_point(cpt["lon"], cpt["lat"])
 
     def select(self, cpt_id: str) -> None:
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row, 0)
-            if item is not None and item.data(ITEM_DATA_USER_ROLE) == cpt_id:
-                self.table.selectRow(row)
-                self.table.scrollToItem(item)
-                return
+        if self.campaign.currentData() != _ALL and cpt_id not in self._name_items:
+            self.campaign.setCurrentIndex(self.campaign.findData(_ALL))
+        item = self._name_items.get(cpt_id)
+        if item is not None:
+            self.table.selectRow(item.row())
+            self.table.scrollToItem(item)
 
     def _trace_clicked(self, cpt_id: str) -> None:
         self.select(cpt_id)
         self.open_logs([cpt_id])
 
     # -- logs ------------------------------------------------------------------------------
-    def open_logs(self, cpt_ids: Optional[List[str]] = None) -> None:
+    def open_logs(self, cpt_ids: Optional[List[str]] = None, *, report=False) -> None:
         ids = list(cpt_ids or self.selected_ids() or self.ordered_ids()[:1])
         if not ids:
             return
@@ -538,16 +571,52 @@ class CptPanel(QWidget):
             self._log_window = CptLogWindow(self.model, self.dock if isinstance(self.dock, QWidget)
                                             else self.window())
             self._log_window.cptChosen.connect(self._log_chosen)
+            self._log_window.commentRequested.connect(self._comment)
+            self._log_window.comment_button.setVisible(callable(getattr(self.dock, "comment_hook", None)))
         self._log_window.set_order(self.ordered_ids(), self.placements)
-        self._log_window.show_cpts(ids)
+        self._log_window.show_cpts(ids, report=report)
         self._log_window.show()
         self._log_window.raise_()
 
     def _log_chosen(self, cpt_id: str) -> None:
+        if cpt_id and cpt_id not in self.selected_ids():
+            with ui_helpers.silent_rebuild(self.table):
+                self.select(cpt_id)
         self.plot.set_selected_cpt(cpt_id)
         self.highlight(cpt_id)
 
     # -- actions --------------------------------------------------------------------------
+    def _reports(self):
+        from .cpt_report_dialog import ReportDialog
+        if qt_exec(ReportDialog(self.model, self)):
+            self.refresh()
+            if self.register.reports:
+                self.campaign.setCurrentIndex(self.campaign.findData(cpt_reports.REPORT_GROUP))
+            self.ensure_map_layer()
+
+    def _comment(self, cpt_id):
+        from ..route_comments import model as comments
+        from ..route_comments.route_ref import CaptureRoute
+        cpt = self.register.by_id(cpt_id) or {}
+        placement = self.placements.get(cpt_id) or {}
+        hook = getattr(self.dock, "comment_hook", None)
+        if not hook or cpt.get("lat") is None:
+            return
+        layer = self.model.route_layer
+        capture = None
+        if layer is not None and not is_deleted(layer) and self.model.route is not None:
+            distance = self.model.route._distance
+            capture = CaptureRoute(layer, self.model.route, distance, distance.sourceCrs())
+        data = {"text": cpt["name"], "wgs84": (cpt["lat"], cpt["lon"])}
+        kind = comments.REF_LOCATION
+        if cpt.get("kp_anchor") and capture and placement.get("status") == "placed":
+            kind = comments.REF_ROUTE_POINT
+            data["kp_km"] = placement["kp"]
+        elif cpt.get("kp_anchor"):
+            QMessageBox.information(self, "CPT report", "Select the original route to comment at this route KP.")
+            return
+        hook(kind, capture, data)
+
     def _sources(self) -> None:
         from .source_links_dialog import open_sources
         campaign = self.selected_campaign()
@@ -606,7 +675,7 @@ class CptPanel(QWidget):
                                 "Stored CPTs have been kept. Use Edit… to review changed files or CPT names.")
             return
         before = len([c for c in self.register.cpts if c.get("campaign_id") == campaign["campaign_id"]])
-        updated = dict(campaign, config=cpt_register.stamp_fingerprints(campaign.get("config") or {}),
+        updated = dict(campaign, config=cpt_register.stamp_fingerprints(campaign.get("config") or {}, project_paths=True),
                        imported_utc=schema.utc_now_iso())
         if self.save(updated, built["cpts"], built["readings"]):
             QMessageBox.information(self, "Reload CPTs",
@@ -677,12 +746,18 @@ class CptPanel(QWidget):
         except (KeyError, RuntimeError):
             return
         if cpt_id:
-            self.select(str(cpt_id))
+            cpt_id = str(cpt_id)
+            self.select(cpt_id)
+            if (self.isVisible() and (self.register.by_id(cpt_id) or {}).get("reports")
+                    and (self._log_window is None or not self._log_window.isVisible())):
+                self.open_logs([cpt_id], report=True)
 
     def _map_toggled(self, checked: bool) -> None:
         QSettings().setValue(f"{_SETTINGS_ROOT}/cpt_layer_visible", bool(checked))
         try:
             from . import map_layers
+            if checked:
+                self.ensure_map_layer()
             map_layers.set_cpt_layer_visible(QgsProject.instance(), self.model.store.gpkg_path,
                                              bool(checked))
         except Exception:
@@ -695,7 +770,18 @@ class CptPanel(QWidget):
         from . import map_layers
         layer = map_layers.find_layer(QgsProject.instance(), self.model.store.gpkg_path,
                                       schema.CPT_LAYER_NAME)
-        if layer is None and self.register.cpts and self.show_map.isChecked():
+        if self.show_map.isChecked() and self._checked_map_headers is not self.register.display:
+            self._checked_map_headers = self.register.display
+            if self.register.reports:
+                # A previous plugin version can regenerate this map using only its AGS records.
+                expected = sum(c.get("lat") is not None and c.get("lon") is not None
+                               for c in self.register.display.values())
+                saved = layer if layer is not None else self.model.store.open_layer(schema.CPT_LAYER_NAME)
+                actual = saved.featureCount() if saved is not None else 0
+                del saved
+                if actual != expected:
+                    self.model.write_cpt_layer()
+        if layer is None and self.register.display and self.show_map.isChecked():
             self._ensure_layer()
             return
         self._watch_layer(layer)

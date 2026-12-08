@@ -2230,6 +2230,9 @@ class RouteCommentsDock(QDockWidget):
         Tool's hook gives it). Without a route a map position has no KP."""
         if kind == model.REF_GENERAL:
             return model.general_values()
+        if kind == model.REF_LOCATION and "wgs84" in data:
+            lat, lon = data["wgs84"]
+            return capture.location_from_wgs84(lat, lon) if capture else location_without_route(lat, lon)
         if capture is None:
             if kind != model.REF_LOCATION:
                 raise ValueError("A KP needs a route: set the KP Mouse Tool's reference line.")
@@ -2258,6 +2261,8 @@ class RouteCommentsDock(QDockWidget):
             return None
         try:
             values = self._capture_values(kind, capture, data)
+            if data.get("text"):
+                values["text"] = data["text"]
         except (ValueError, KeyError, RuntimeError) as exc:
             self._error("New comment", exc)
             return None

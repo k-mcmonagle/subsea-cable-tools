@@ -674,6 +674,7 @@ class SubseaCableTools:
             try:
                 from .burial.burial_dock import BurialPlannerDock
                 self.burial_dock = BurialPlannerDock(self.iface)
+                self.burial_dock.comment_hook = self._add_route_comment
             except Exception:
                 self.burial_dock = None
                 self._report_open_failure("Burial Planner could not be opened.")

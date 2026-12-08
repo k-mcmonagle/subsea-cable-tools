@@ -24,6 +24,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Burial Planner** can import a CPT report list, review the matches to AGS tests and browse original PDFs and PNGs in route order.
+
+- **Burial Planner** exports sections, events and hazards as KML, self-contained KMZ or zipped Shapefiles with QGIS styles.
+
 - **Burial Planner — Installation Paths** can solve each planned plough run from PLDN to PLUP, with gaps at skips in the tool and tow tracks. Changing the deployment limits flags the saved paths for regeneration.
 
 - **Translate KPs and Ranges Between RPLs:** translate KP fields, non-spatial tables, pasted lists or point/line geometry, preserving attributes and reporting ranges that need review; optionally rebuild accepted points and ranges on the new route. Available in Processing and from the KP Mouse Tool's right-click menu; numeric inputs must use the selected old route's measured KP basis, common pasted KP headers are detected automatically, and the log explains empty map outputs with feature counts and exclusion reasons.

@@ -419,6 +419,7 @@ class _ProfileSplitter(QSplitter):
 class BurialProfileWidget(QWidget):
     kpHovered = pyqtSignal(float)
     kpClicked = pyqtSignal(float)
+    cptClicked = pyqtSignal(str)
     kpDoubleClicked = pyqtSignal(float)
     eventMoveRequested = pyqtSignal(str, float)
 
@@ -777,11 +778,12 @@ class BurialProfileWidget(QWidget):
         item.addItem(self._event_markers, ignoreBounds=True)
         # CPTs near the route (Ground Model ▸ CPTs): a marker on the seabed
         # at each CPT's KP; the readout names them.
-        self._cpts: List[Tuple[float, str]] = []
+        self._cpts: List[Tuple[float, str, Optional[str]]] = []
         self._cpt_markers = pg.ScatterPlotItem(
             symbol="t", size=11, pen=pg.mkPen("#ffffff", width=1.0),
             brush=pg.mkBrush("#7a1f5c"))
         self._cpt_markers.setZValue(11)
+        self._cpt_markers.sigClicked.connect(self._cpt_clicked)
         item.addItem(self._cpt_markers, ignoreBounds=True)
         self._series: List[Tuple[float, float]] = []
         self._series_ys: List[float] = []
@@ -1660,20 +1662,25 @@ class BurialProfileWidget(QWidget):
         self._lane_content = None
         self._update_lane()
 
-    def set_cpts(self, points: List[Tuple[float, str]]) -> None:
-        """CPT markers: ``(kp, label)`` drawn on the seabed at each KP."""
-        self._cpts = sorted((float(kp), str(label)) for kp, label in points or [])
+    def set_cpts(self, points) -> None:
+        """CPT markers on the seabed, with an optional id for opening a log."""
+        self._cpts = sorted(((float(p[0]), str(p[1]), p[2] if len(p) > 2 else None) for p in points or []),
+                            key=lambda point: (point[0], point[1]))
         self._place_cpt_markers()
+
+    def _cpt_clicked(self, _item, spots, *_args):
+        if not self.measuring() and len(spots) and spots[0].data():
+            self.cptClicked.emit(spots[0].data())
 
     def _place_cpt_markers(self) -> None:
         spots = []
         if self._cpts and self._series_xs:
             depths = [d for _x, d in self._series]
-            for kp, _label in self._cpts:
+            for kp, _label, cpt_id in self._cpts:
                 depth = interpolate_covered(self._series_xs, depths, kp)
                 if depth is not None:
-                    spots.append((kp, depth))
-        self._cpt_markers.setData([s[0] for s in spots], [s[1] for s in spots])
+                    spots.append((kp, depth, cpt_id))
+        self._cpt_markers.setData([s[0] for s in spots], [s[1] for s in spots], data=[s[2] for s in spots])
         self._cpt_markers.setVisible(bool(spots) and self.overlay_visible("cpts"))
 
     def cpt_labels_at(self, kp: float, pixels: float = 6.0) -> List[str]:
@@ -1683,7 +1690,7 @@ class BurialProfileWidget(QWidget):
             tolerance = abs(self.plot.getPlotItem().vb.viewPixelSize()[0]) * pixels
         except Exception:
             tolerance = 0.0
-        return [f"CPT {label}" for cpt_kp, label in self._cpts if abs(cpt_kp - kp) <= tolerance]
+        return [f"CPT {label}" for cpt_kp, label, _ident in self._cpts if abs(cpt_kp - kp) <= tolerance]
 
     def overlay_labels_at(self, kp: float) -> List[str]:
         """Overlay/section descriptions under a KP (the old region tooltips).

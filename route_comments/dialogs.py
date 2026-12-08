@@ -304,7 +304,7 @@ class NewCommentDialog(QDialog):
         self.form.set_choices(statuses, priorities)
         self.form.set_fields(fields)
         self.form.load({"status": default_status, "priority": default_prio, "author": default_author(),
-                        "comment_date": today()})
+                        "comment_date": today(), "text": values.get("text") or ""})
         self.form.set_more_visible(bool(QSettings().value(f"{SETTINGS}/new_more", False, type=bool)))
         layout.addWidget(self.form)
 

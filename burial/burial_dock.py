@@ -482,6 +482,7 @@ class BurialPlannerDock(QDockWidget):
         profile_status_row.addWidget(self.profile_cancel)
         profile_layout.addWidget(self.profile_header)
         self.profile = BurialProfileWidget()
+        self.profile.cptClicked.connect(lambda ident: self.ground_tab.cpts._trace_clicked(ident))
         self.profile.link_kp_plot(self.paths_tab.dcc_plot)
         self.profile.link_kp_plot(self.ground_tab.plot.plot)
         settings = QSettings()

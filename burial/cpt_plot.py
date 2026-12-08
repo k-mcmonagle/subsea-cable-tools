@@ -274,7 +274,7 @@ def build_entries(register, placements: List[Dict], channel: str, values: Dict,
     value of ``channel`` among the placed CPTs (within ``depth_window``),
     rounded up to 1, 2, 2.5 or 5 × 10^n.
     """
-    placed = [p for p in placements if p.get("status") == "placed"]
+    placed = [p for p in placements if p.get("status") == "placed" and not p.get("report_only")]
     if not placed:
         return [], 1.0
     from .cpt_register import side_text

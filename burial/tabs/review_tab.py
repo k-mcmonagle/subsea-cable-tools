@@ -101,11 +101,14 @@ class ReviewTab(QWidget):
              ("Events CSV…", self._export_events),
              ("Sections CSV…", self._export_sections),
              ("Hazards CSV…", self._export_hazards),
-             ("Input register CSV…", self._export_inputs)),
+             ("Input register CSV…", self._export_inputs),
+             None,
+             ("Plan map (KML / KMZ)…", lambda: self._export_map(False)),
+             ("Plan map (zipped Shapefiles)…", lambda: self._export_map(True))),
             tooltip="Export the report (one self-contained HTML file with "
                     "summary, profile snapshot, sections, events, the "
                     "Exclusion stack, input register, provenance and change "
-                    "log) or the individual CSV registers.")
+                    "log), CSV registers, or mapped sections, events and hazards.")
         io_row.addWidget(self.export_button)
         io_row.addSpacing(12)
         self.import_button = QPushButton("Import events / KP ranges CSV…")
@@ -296,6 +299,30 @@ class ReviewTab(QWidget):
                                 f"Could not write the CSV: {exc}")
             return
         self.status_label.setText(f"Exported {kind} CSV → {path}")
+
+    def _export_map(self, shapefiles):
+        from pathlib import Path
+        from ..spatial_export import export_plan
+
+        if not self.model.plan:
+            return
+        name = schema.sanitize_slug(self.model.plan.get("name") or "plan")
+        filters = "Shapefile archive (*.zip)" if shapefiles else "KML document (*.kml);;KMZ with icons (*.kmz)"
+        path, chosen = QFileDialog.getSaveFileName(self, "Export sections, events and hazards",
+                                                   name + (".zip" if shapefiles else ".kml"), filters)
+        if not path:
+            return
+        allowed = (".zip",) if shapefiles else (".kml", ".kmz")
+        if Path(path).suffix.lower() not in allowed:
+            path += ".kmz" if "*.kmz" in chosen else allowed[0]
+        try:
+            canvas = getattr(self.dock, "canvas", None)
+            counts = export_plan(self.model, path, canvas.mapSettings() if canvas else None)
+        except (OSError, ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Export plan map", str(exc))
+            return
+        self.status_label.setText("Exported " + ", ".join(f"{n} {k.lower()}" for k, n in counts.items())
+                                  + f" → {path}")
 
     def _export_report(self) -> None:
         from ..report_profile import saved_profile_figure

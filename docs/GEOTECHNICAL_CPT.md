@@ -1,4 +1,4 @@
-# CPTs from AGS files
+# CPTs from AGS files and survey reports
 
 Open **Burial Planner → Planning → Ground Model** and set **Display** to
 **CPTs**. CPT imports belong to the project: every plan sees them, each plan
@@ -8,6 +8,18 @@ Processing algorithm **Geotechnical ▸ Import AGS CPT Data**.
 
 All derived values are screening values (beta — check outputs). The
 contractor's interpretation and laboratory results take precedence.
+
+## Link PDF and PNG reports
+
+In **Planning → Ground Model → Display → CPTs**, choose **CPT reports…**. Use **Add from CSV…** for a survey list or **Add PDF / PNG…** to select files directly. A CSV can contain just `Filename,KP`, or a CPT name and survey coordinates. Map the columns and choose the report folder once. Eastings and northings need their source CRS. Latitude and longitude may be decimal degrees or degrees and minutes.
+
+The preview shows one row per report link. An explicit filename takes priority. A unique filename stem can match an original PDF even when the CSV names an old PNG or another user's sync folder. A unique CPT name suggests its AGS test. Double-click the **AGS test** cell to correct the match or select **Report only**. **Choose file for row…** fixes an ambiguous or missing file. Importing the same row again keeps the existing mapping. If two rows give the same file and CPT name different positions, both appear for review. If AGS data arrives later, **Suggest AGS matches** revisits the unlinked rows. **Save mappings** applies the reviewed changes. Reopening the list lets you repair or remove links.
+
+Surveyed points are measured on each plan's route. A row located by KP alone records the original route, geometry and KP basis. Its offset is unknown. Report-only locations appear as diamonds at the seabed on the Ground Model plot when **CPT traces** is on. Numerical sections use the measured AGS tests.
+
+Double-click a report in the CPT table or click a report marker to open it. On the **Report** tab, the arrows at the top step through CPTs in route order. **Previous page** and **Next page** step through the current PDF. Use the wheel to zoom, drag to pan, or choose **Open original**. Where a QGIS installation lacks a PDF image reader, **Open original** uses the computer's PDF viewer. **Add route comment…** starts a comment at the selected test.
+
+Keep the plan GeoPackage and reports in the same relative layout under the shared synced folder. For example, a plan in `plans/` can link to `../reports/CPT-012.pdf`. Each user can have a different sync root. A link across Windows drives requires an absolute path and is marked in the preview. Report files stay in the folder you choose. AGS readings are still saved in the GeoPackage. Adding reports preserves the plan file's existing format version.
 
 ## 1. Importing
 

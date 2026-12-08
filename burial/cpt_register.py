@@ -40,6 +40,7 @@ from ..geotech import positions as pos_mod
 from ..processing.cable_lay_parsers import WKT_KEY
 from ..qgis_compat import WKB_POINT
 from . import schema
+from . import cpt_reports
 from .source_links import file_path
 from .plan_import import parse_delimited, read_grid
 
@@ -288,7 +289,7 @@ def changed_sources(campaign: Dict) -> List[str]:
     return out
 
 
-def stamp_fingerprints(config: Dict) -> Dict:
+def stamp_fingerprints(config: Dict, *, project_paths=False) -> Dict:
     """``config`` with each source's current fingerprint recorded."""
     out = dict(config)
     out["files"] = [dict(f, fingerprint=file_fingerprint(f.get("path") or ""))
@@ -296,6 +297,11 @@ def stamp_fingerprints(config: Dict) -> Dict:
     if (config.get("positions") or {}).get("path"):
         out["positions"] = dict(config["positions"],
                                 fingerprint=file_fingerprint(config["positions"]["path"]))
+    project_file = QgsProject.instance().fileName() if project_paths else ""
+    if project_file:
+        for entry in [*out["files"], out.get("positions") or {}]:
+            if entry.get("path"):
+                entry["path"] = cpt_reports.portable_path(file_path(entry["path"]), project_file)
     return out
 
 
@@ -308,19 +314,24 @@ class CptRegister:
         self._key = None
         self.campaigns: List[Dict] = []
         self.cpts: List[Dict] = []
+        self.display = {}
+        self.reports = []
         self._readings: Dict[str, Dict] = {}
         self._derived: Dict[Tuple, Dict] = {}
 
     def refresh(self, force: bool = False) -> bool:
         """Re-read when the campaigns changed; True when something was re-read."""
         campaigns = self.store.list_cpt_campaigns()
+        reports = self.store.read_table(schema.TABLE_CPT_REPORT)
         key = tuple((c.get("campaign_id"), c.get("imported_utc"), c.get("name"),
                      c.get("status")) for c in campaigns)
-        if not force and key == self._key:
+        if not force and key == self._key and reports == self.reports:
             self.campaigns = campaigns
             return False
         self.campaigns = campaigns
         self.cpts = self.store.list_cpts()
+        self.reports = reports
+        self.display = cpt_reports.display_headers(self.cpts, reports)
         self._readings = {}
         self._derived = {}
         self._key = key
@@ -333,7 +344,7 @@ class CptRegister:
         return next((c for c in self.campaigns if c.get("campaign_id") == campaign_id), None)
 
     def by_id(self, cpt_id: str) -> Optional[Dict]:
-        return next((c for c in self.cpts if c.get("cpt_id") == cpt_id), None)
+        return self.display.get(cpt_id)
 
     def readings(self, cpt_ids: Sequence[str]) -> Dict[str, Dict]:
         missing = [i for i in cpt_ids if i not in self._readings]
@@ -395,7 +406,7 @@ def _route_crs(route):
         return QgsCoordinateReferenceSystem("EPSG:4326")
 
 
-def place(route, cpts: Sequence[Dict], max_offset_m: float, half_range_m: float
+def place(route, cpts: Sequence[Dict], max_offset_m: float, half_range_m: float, *, report_basis=""
           ) -> Tuple[List[Dict], List[str]]:
     """KP, signed offset (+ starboard of increasing KP) and the KP range each
     CPT represents on ``route``.
@@ -416,6 +427,14 @@ def place(route, cpts: Sequence[Dict], max_offset_m: float, half_range_m: float
         row = {"cpt_id": cpt.get("cpt_id"), "name": cpt.get("name"), "kp": None,
                "offset_m": None, "start_kp": None, "end_kp": None, "status": "no position"}
         rows.append(row)
+        row["report_only"] = bool(cpt.get("report_only"))
+        anchor = cpt.get("kp_anchor")
+        if anchor:
+            if report_basis and anchor["route_basis"] == report_basis:
+                row.update(kp=anchor["kp"], status="placed")
+            else:
+                row["status"] = "KP on " + anchor["route_label"]
+            continue
         if cpt.get("lat") is None or cpt.get("lon") is None:
             continue
         try:
@@ -430,7 +449,7 @@ def place(route, cpts: Sequence[Dict], max_offset_m: float, half_range_m: float
         row["offset_m"] = hit.dcc_m * _side(route, hit.kp_km, hit.snapped_xy, point, geographic)
         row["status"] = "placed" if hit.dcc_m <= max_offset_m + 1e-9 else "too far"
     notes: List[str] = []
-    placed = sorted((r for r in rows if r["status"] == "placed"),
+    placed = sorted((r for r in rows if r["status"] == "placed" and not r["report_only"]),
                     key=lambda r: (r["kp"], abs(r["offset_m"] or 0.0)))
     half = max(0.0, float(half_range_m)) / 1000.0
     lo_limit, hi_limit = route.start_kp_km, route.end_kp_km
@@ -485,7 +504,7 @@ def write_layer(store, campaigns: Sequence[Dict], cpts: Sequence[Dict]) -> int:
         if cpt.get("lat") is None or cpt.get("lon") is None:
             continue
         row = {key: cpt.get(key) for key, _type in schema.CPT_LAYER_FIELDS}
-        row["campaign"] = names.get(cpt.get("campaign_id"), "")
+        row["campaign"] = "CPT reports" if cpt.get("report_only") else names.get(cpt.get("campaign_id"), "")
         row[WKT_KEY] = f"POINT ({float(cpt['lon'])!r} {float(cpt['lat'])!r})"
         rows.append(row)
     return store.write_spatial_layer(schema.CPT_LAYER_NAME, schema.CPT_LAYER_FIELDS, WKB_POINT, rows)

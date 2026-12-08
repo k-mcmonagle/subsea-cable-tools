@@ -74,6 +74,7 @@ TABLE_ANALYSIS = "bp_analysis"
 TABLE_CPT_CAMPAIGN = "bp_cpt_campaign"
 TABLE_CPT = "bp_cpt"
 TABLE_CPT_DATA = "bp_cpt_data"
+TABLE_CPT_REPORT = "bp_cpt_report"
 
 FieldSpec = Tuple[str, str]
 
@@ -784,6 +785,13 @@ CPT_DATA_FIELDS: List[FieldSpec] = [
     ("readings_json", "str"),        # {"depth": [...], "channels": {...}, "units": {...}}
 ]
 
+# Independent of AGS imports so older writers and AGS reloads preserve report links.
+CPT_REPORT_FIELDS: List[FieldSpec] = [
+    ("report_id", "str"), ("name", "str"), ("path", "str"), ("ags_id", "str"),
+    ("lat", "float"), ("lon", "float"), ("kp", "float"),
+    ("route_basis", "str"), ("route_label", "str"),
+]
+
 # Project-scoped soil-class vocabulary (colour + group per code).
 GROUND_CLASS_FIELDS: List[FieldSpec] = [
     ("class_id", "str"),
@@ -867,6 +875,7 @@ REGISTRY_TABLES: Dict[str, List[FieldSpec]] = {
     TABLE_CPT_CAMPAIGN: CPT_CAMPAIGN_FIELDS,
     TABLE_CPT: CPT_FIELDS,
     TABLE_CPT_DATA: CPT_DATA_FIELDS,
+    TABLE_CPT_REPORT: CPT_REPORT_FIELDS,
 }
 
 TABLE_KEYS: Dict[str, str] = {
@@ -895,6 +904,7 @@ TABLE_KEYS: Dict[str, str] = {
     TABLE_CPT_CAMPAIGN: "campaign_id",
     TABLE_CPT: "cpt_id",
     TABLE_CPT_DATA: "cpt_id",
+    TABLE_CPT_REPORT: "report_id",
 }
 
 # Every registry table holding one plan's rows (a ``plan_id`` column), and

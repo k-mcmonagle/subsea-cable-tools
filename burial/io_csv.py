@@ -160,15 +160,21 @@ def sections_csv(plan: Dict, sections: Sequence[Dict], generation_id: str = "",
     ``route`` is the plan's RouteFrame (or None): it supplies the reverse
     KP and start/end positions exactly as the Builder computes them.
     """
-    from . import report as report_mod
-
-    total_km = _route_length_km(route)
     buf = io.StringIO()
     for line in metadata_lines(plan, generation_id):
         buf.write(line + "\r\n")
     writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(SECTION_COLUMNS + section_notes.note_columns(plan))
+    writer.writerows(values for _, values in section_export_rows(plan, sections, tools, route))
+    return buf.getvalue()
+
+
+def section_export_rows(plan, sections, tools, route):
+    """Section id and ordered Builder values shared by the CSV and spatial exports."""
+    from . import report as report_mod
+
+    total_km = _route_length_km(route)
     custom_columns = section_notes.note_columns(plan)
-    writer.writerow(SECTION_COLUMNS + custom_columns)
     refs = schema.section_refs(sections, int(plan.get("direction") or 1),
                                tools_mod.plan_label_method(plan, tools))
     target_default = target_depth.plan_default(plan)
@@ -179,7 +185,7 @@ def sections_csv(plan: Dict, sections: Sequence[Dict], generation_id: str = "",
         end_kp = section.get("end_kp")
         start_lat, start_lon = _position_text(route, start_kp)
         end_lat, end_lon = _position_text(route, end_kp)
-        writer.writerow([
+        yield section.get("section_id"), [
             refs.get(str(section.get("section_id") or ""), ""),
             section.get("kind") or "",
             schema.format_kp(start_kp),
@@ -202,8 +208,7 @@ def sections_csv(plan: Dict, sections: Sequence[Dict], generation_id: str = "",
             section.get("reason_json") or "",
             report_mod.section_reason_text(section),
             ev.export_note(section.get("notes") or ""),
-        ] + [section_notes.cell_text(custom.get(name)) for name in custom_columns])
-    return buf.getvalue()
+        ] + [section_notes.cell_text(custom.get(name)) for name in custom_columns]
 
 
 def hazards_csv(plan: Dict, hazards: Sequence[Dict],

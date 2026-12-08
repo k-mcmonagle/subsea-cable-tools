@@ -224,6 +224,10 @@ class GroundModelPlot(QWidget):
         self._cpt_item.setZValue(12)
         self._cpt_item.setVisible(False)
         item.addItem(self._cpt_item, ignoreBounds=True)
+        self._report_markers = pg.ScatterPlotItem(symbol="d", size=12, brush="#7a1f5c", pen="w",
+                                                   tip=lambda x, y, data: data["name"])
+        self._report_markers.setZValue(16)
+        item.addItem(self._report_markers, ignoreBounds=True)
         self._cpt_legend = ""
         self._cpt_channel = ""
 
@@ -434,6 +438,9 @@ class GroundModelPlot(QWidget):
         self.cpt_legend.setVisible(bool(entries))
         self._fit_depth()
 
+    def set_report_markers(self, rows):
+        self._report_markers.setData([r["kp"] for r in rows], [0.0] * len(rows), data=rows)
+
     def set_selected_cpt(self, cpt_id: str) -> None:
         self._cpt_item.set_selected(cpt_id)
 
@@ -512,6 +519,7 @@ class GroundModelPlot(QWidget):
         self.set_target_runs([])
         self.set_numeric(None)
         self.set_cpts([])
+        self.set_report_markers([])
         self.set_annotations([])
         self.set_horizons([])
         self.set_units([], [])
@@ -674,6 +682,12 @@ class GroundModelPlot(QWidget):
         if hit is None:
             return
         kp, depth = hit
+        markers = self._report_markers.pointsAt(QPointF(kp, depth))
+        if len(markers):
+            report = markers[0].data()
+            self.cptClicked.emit(report["cpt_id"])
+            self.kpClicked.emit(report["kp"])
+            return
         cpt = self.cpt_at(kp, depth)
         if cpt is not None:
             self.cptClicked.emit(str(cpt["cpt_id"]))

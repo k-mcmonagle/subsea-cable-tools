@@ -189,6 +189,7 @@ class CptLogWindow(QDialog):
     """Shows CPTs from a ``CptRegister``; ``cptChosen`` follows the main CPT."""
 
     cptChosen = pyqtSignal(str)
+    commentRequested = pyqtSignal(str)
 
     def __init__(self, model, parent=None):
         super().__init__(parent)
@@ -197,6 +198,7 @@ class CptLogWindow(QDialog):
         self.setWindowTitle("CPT logs")
         self.resize(1180, 820)
         self.order: List[str] = []           # cpt ids in route order (navigation)
+        self._order_index = {}
         self.placements: Dict[str, Dict] = {}
         self.current = ""                    # main CPT id
         self.compare: List[str] = []         # extra CPT ids
@@ -253,8 +255,13 @@ class CptLogWindow(QDialog):
                        self.compare_button, self.tracks_button, fit):
             bar.addWidget(widget)
         bar.addStretch(1)
+        self.comment_button = QPushButton("Add route comment…")
+        self.comment_button.clicked.connect(lambda: self.commentRequested.emit(self.current))
+        bar.addWidget(self.comment_button)
         bar.addWidget(export)
         bar.addWidget(image)
+        self.numeric_controls = (self.compare_button, self.tracks_button, fit, export, image)
+        self._viewing_report = False
         layout.addLayout(bar)
         self.header = QLabel()
         self.header.setWordWrap(True)
@@ -279,6 +286,10 @@ class CptLogWindow(QDialog):
         self.tabs.addTab(self.chart, "SBT chart")
         self.table = QTableView()
         self.tabs.addTab(self.table, "Readings")
+        from .cpt_report_view import ReportView
+        self.report = ReportView()
+        self.report_tab = self.tabs.addTab(self.report, "Report")
+        self.tabs.currentChanged.connect(self._tab_changed)
         layout.addWidget(self.tabs, 1)
         hint = QLabel("Drag to pan, wheel to zoom (depth zoom is shared by every track); right-click a "
                       "track for its axis options. Derived values use the CPT settings of this project "
@@ -297,15 +308,14 @@ class CptLogWindow(QDialog):
 
     def set_order(self, order: Sequence[str], placements: Optional[Dict[str, Dict]] = None) -> None:
         """CPT ids in navigation order and their placements on the plan route."""
-        self.order = list(order)
+        self.order = [ident for ident in order if self.register.by_id(ident) is not None]
+        self._order_index = {ident: index for index, ident in enumerate(self.order)}
         self.placements = dict(placements or {})
         current = self.current
         self.choose.blockSignals(True)
         self.choose.clear()
         for cpt_id in self.order:
             cpt = self.register.by_id(cpt_id)
-            if cpt is None:
-                continue
             placement = self.placements.get(cpt_id) or {}
             label = cpt.get("name") or cpt_id
             if placement.get("kp") is not None:
@@ -313,20 +323,26 @@ class CptLogWindow(QDialog):
                 if placement.get("status") != "placed":
                     label += " (off route)"
             self.choose.addItem(label, cpt_id)
-        self.choose.setCurrentIndex(max(0, self.choose.findData(current)))
+        self.choose.setCurrentIndex(self._order_index.get(current, 0))
         self.choose.blockSignals(False)
         self._sync_nav()
 
-    def show_cpts(self, cpt_ids: Sequence[str]) -> None:
+    def show_cpts(self, cpt_ids: Sequence[str], *, report=False) -> None:
         """Show ``cpt_ids[0]`` with the others overlaid."""
         ids = [i for i in cpt_ids if self.register.by_id(i) is not None]
         if not ids:
             return
         self.current = ids[0]
-        self.compare = [i for i in ids[1:] if i != self.current][:_MAX_COMPARE]
+        self.compare = [i for i in ids[1:]
+                        if i != self.current and not self.register.by_id(i).get("report_only")][:_MAX_COMPARE]
         self.choose.blockSignals(True)
-        self.choose.setCurrentIndex(max(0, self.choose.findData(self.current)))
+        self.choose.setCurrentIndex(self._order_index.get(self.current, 0))
         self.choose.blockSignals(False)
+        if report and self.register.by_id(self.current).get("reports"):
+            previous = self.tabs.blockSignals(True)
+            self.tabs.setTabEnabled(self.report_tab, True)
+            self.tabs.setCurrentIndex(self.report_tab)
+            self.tabs.blockSignals(previous)
         self.redraw()
         self.cptChosen.emit(self.current)
 
@@ -347,10 +363,10 @@ class CptLogWindow(QDialog):
         if not self.isVisible():
             return
         self.compare = [i for i in self.compare if self.register.by_id(i) is not None]
-        if self.register.by_id(self.current) is None:
+        if self.current not in self._order_index:
             self.current = self.order[0] if self.order else ""
             self.choose.blockSignals(True)
-            self.choose.setCurrentIndex(max(0, self.choose.findData(self.current)))
+            self.choose.setCurrentIndex(0)
             self.choose.blockSignals(False)
         self.redraw()
 
@@ -371,12 +387,35 @@ class CptLogWindow(QDialog):
 
     # -- drawing ---------------------------------------------------------------------
     def redraw(self) -> None:
-        self._channels_for_shown = {cpt_id: self.channels(cpt_id) for cpt_id in self.shown()}
+        cpt = self.register.by_id(self.current) or {}
+        self.comment_button.setEnabled(cpt.get("lat") is not None)
+        records = cpt.get("reports") or []
+        previous = self.tabs.blockSignals(True)
+        self.tabs.setTabEnabled(self.report_tab, bool(records))
+        only = bool(cpt.get("report_only"))
+        for index in range(self.report_tab):
+            self.tabs.setTabEnabled(index, not only)
+        if only:
+            self.tabs.setCurrentIndex(self.report_tab)
+        elif not records and self.tabs.currentIndex() == self.report_tab:
+            self.tabs.setCurrentIndex(0)
+        self.tabs.blockSignals(previous)
         self._update_header()
+        self._sync_nav()
+        self._viewing_report = self.tabs.currentIndex() == self.report_tab
+        for control in self.numeric_controls:
+            control.setEnabled(not self._viewing_report)
+        if self._viewing_report:
+            self.report.set_reports(records, self.model.store.gpkg_path)
+            return
+        self._channels_for_shown = {cpt_id: self.channels(cpt_id) for cpt_id in self.shown()}
         self._draw_log()
         self._draw_chart()
         self._fill_table()
-        self._sync_nav()
+
+    def _tab_changed(self, _index):
+        if self._viewing_report or self.tabs.currentIndex() == self.report_tab:
+            self.redraw()
 
     def _update_header(self) -> None:
         cpt = self.register.by_id(self.current)
@@ -387,14 +426,15 @@ class CptLogWindow(QDialog):
         campaign = self.register.campaign(cpt.get("campaign_id") or "") or {}
         parts = [f"<b style='font-size:13px'>{_esc(cpt.get('name'))}</b>"]
         if placement.get("kp") is not None:
-            parts.append(f"KP {schema.format_kp(placement['kp'])} ({_esc(side_text(placement.get('offset_m')))})")
+            side = side_text(placement.get("offset_m")) if placement.get("offset_m") is not None else "offset unknown"
+            parts.append(f"KP {schema.format_kp(placement['kp'])} ({_esc(side)})")
         for label, value, unit in (("water depth", cpt.get("water_depth_m"), "m"),
                                    ("penetration", cpt.get("final_depth_m") or cpt.get("max_depth_m"), "m")):
             if value is not None:
                 parts.append(f"{label} {value:.2f} {unit}")
         if cpt.get("tested"):
             parts.append(_esc(cpt["tested"]))
-        parts.append(f"{_esc(cpt.get('source_file'))} ({_esc(cpt.get('ags_version'))})")
+        parts.append(_esc(cpt.get("source_file")) + (f" ({_esc(cpt['ags_version'])})" if cpt.get("ags_version") else ""))
         if campaign.get("name"):
             parts.append(_esc(campaign["name"]) + (f" {_esc(campaign['revision'])}" if campaign.get("revision") else ""))
         text = " · ".join(parts)
@@ -764,14 +804,14 @@ class CptLogWindow(QDialog):
             self.cptChosen.emit(cpt_id)
 
     def _step(self, direction: int) -> None:
-        if not self.order or self.current not in self.order:
+        if self.current not in self._order_index:
             return
-        index = self.order.index(self.current) + direction
+        index = self._order_index[self.current] + direction
         if 0 <= index < len(self.order):
             self.show_cpts([self.order[index]] + self.compare)
 
     def _sync_nav(self) -> None:
-        index = self.order.index(self.current) if self.current in self.order else -1
+        index = self._order_index.get(self.current, -1)
         self.prev_button.setEnabled(index > 0)
         self.next_button.setEnabled(0 <= index < len(self.order) - 1)
 
@@ -781,9 +821,9 @@ class CptLogWindow(QDialog):
         clear.triggered.connect(lambda: self.show_cpts([self.current]))
         self.compare_menu.addSeparator()
         for cpt_id in self.order:
-            if cpt_id == self.current:
-                continue
             cpt = self.register.by_id(cpt_id) or {}
+            if cpt_id == self.current or cpt.get("report_only"):
+                continue
             action = self.compare_menu.addAction(cpt.get("name") or cpt_id)
             action.setCheckable(True)
             action.setChecked(cpt_id in self.compare)

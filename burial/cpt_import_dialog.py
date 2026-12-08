@@ -710,7 +710,7 @@ class CptImportDialog(QDialog):
         name = self.name.text().strip() or self._default_name()
         campaign = dict(self.campaign)
         campaign.update({
-            "name": name, "config": cpt_register.stamp_fingerprints(self.current_config()),
+            "name": name, "config": cpt_register.stamp_fingerprints(self.current_config(), project_paths=True),
             "originator": self.originator.text().strip(), "revision": self.revision.text().strip(),
             "status": self.status.currentText(),
             "received_utc": self.received.date().toString("yyyy-MM-dd"),
